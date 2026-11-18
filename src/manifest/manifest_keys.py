@@ -123,6 +123,15 @@ YamlSchemaElement(
     tyype=YamlSchemaElementType.STRING),
 ]
 
+lstPerformanceSchemaElements = [
+    YamlSchemaElement(
+        "useLibdeflate",
+        doc="If true, Drop-seq Java programs use htsjdk's libdeflate for (de)compression "
+            "(adds --USE_JDK_DEFLATER true --USE_JDK_INFLATER true).  Intended for performance A/B testing.  "
+            "Default: false.",
+        tyype=YamlSchemaElementType.BOOLEAN),
+]
+
 dctStageSchemaElements = {
     Stage.alignment.value: lstAlignmentSchemaElements,
     Stage.cbrb.value: lstCbrbSchemaElements,
@@ -154,7 +163,8 @@ YamlSchemaElement(
 YamlSchemaElement(
     "targetBamSizeMBytes", doc="Target BAM size in MB.  Default: 2048.", tyype=YamlSchemaElementType.INT),] +
                           lstAlignmentSchemaElements + lstCbrbSchemaElements + lstCellSelectionSchemaElements +
-                          lstStandardAnalysisSchemaElements + lstDropulationSchemaElements + lstMmcSchemaElements)
+                          lstStandardAnalysisSchemaElements + lstDropulationSchemaElements + lstMmcSchemaElements +
+                          lstPerformanceSchemaElements)
 
 _lstSnRnaManifestKeys = [
 YamlSchemaElement(
@@ -224,7 +234,8 @@ def makeStartAtManifestKey(startAt: str, schemaElements: List[YamlSchemaElement]
 
 # Iterate over the StartAt enum to create a manifest key class for each value
 dctStartAtManifestKeys = {}
-_lstStartAtSchemaElements = lstMmcSchemaElements
+# useLibdeflate applies to every stage, so it is part of the base list that every start stage extends.
+_lstStartAtSchemaElements = lstMmcSchemaElements + lstPerformanceSchemaElements
 dctStartAtManifestKeys[Stage.mmc.value] = makeStartAtManifestKey(Stage.mmc.value, _lstStartAtSchemaElements)
 _lstStartAtSchemaElements = lstDropulationSchemaElements + _lstStartAtSchemaElements
 dctStartAtManifestKeys[Stage.dropulation.value] = makeStartAtManifestKey(Stage.dropulation.value, _lstStartAtSchemaElements)
