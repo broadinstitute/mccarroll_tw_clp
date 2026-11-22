@@ -11,7 +11,7 @@ from util.argparse_util import LaunchSnRnaError, gcs_path_type
 from manifest.constants import FASTQ_READ1, FASTQ_READ2
 from manifest.manifest_keys import libraries, libraryDefaults, SnRnaDragenManifestKey, library, experimentDate, rgsm
 from manifest.util.manifest_util import YamlManifestUtil
-import util.gcs_util as gcs_util
+import util.path_util as path_util
 from util import misc_util
 
 _FASTQ_LIST_COLUMNS = ["RGSM", "Read1File", "Read2File"] # We don't care about columns "RGID", "RGLB", "Lane"
@@ -40,6 +40,23 @@ class LaunchSnRnaDragen(LaunchSnRna):
         self.fastq_list_path = f"{self.run_folder}/Reports/fastq_list.csv"
 
         self.manifests = YamlManifestUtil.apply_defaults(self.manifest, libraryDefaults, libraries)
+        if args.output_dir and len(self.manifests) > 1:
+            raise LaunchSnRnaError(
+                f"--output-dir cannot be used with multiple libraries ({len(self.manifests)} found in manifest), "
+                "because they would all write to the same output directory.")
+        # Libraries with the same run name would write to the same default output directory.
+        # This can't be detected by checking for pre-existing output, because the directory
+        # doesn't exist until a launched workflow starts writing to it.
+        seen_run_names = set()
+        for manifest in self.manifests:
+            if 'experimentDate' not in manifest or 'library' not in manifest:
+                continue  # Missing required keys are reported by manifest validation.
+            run_name = self.getRunName(manifest)
+            if run_name in seen_run_names:
+                raise LaunchSnRnaError(
+                    f"Multiple libraries have the same experimentDate and library ('{run_name}'), "
+                    "so they would write to the same output directory.")
+            seen_run_names.add(run_name)
         # These statements just needed to satisfy manifest validation.
         self.manifest[libraries.name] = copy.deepcopy(self.manifests)
         self.manifest.pop(libraryDefaults.name, None)
@@ -67,7 +84,7 @@ class LaunchSnRnaDragen(LaunchSnRna):
     def load_fastq_list(self) -> Dict[str, List[Tuple[str, str]]]:
         """Load Reports/fastq_list.csv from the run folder, grouped by RGSM,
         with Read1File/Read2File reduced to just the filename."""
-        rows = gcs_util.load_gcs_csv(self.fastq_list_path, required_columns=_FASTQ_LIST_COLUMNS)
+        rows = path_util.load_csv_rows(self.fastq_list_path, required_columns=_FASTQ_LIST_COLUMNS)
         result: Dict[str, List[Tuple[str, str]]] = {}
         for row in rows:
             read1 = row["Read1File"].rsplit("/", 1)[-1]
