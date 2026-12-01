@@ -49,6 +49,11 @@ lstAlignmentSchemaElements = [
         doc="Tell workflow the version of STAR aligner so that it can find a compatible index in the reference bundle.  "
             "Default: discover the version automatically.",
         tyype=YamlSchemaElementType.STRING),
+    YamlSchemaElement(
+        "forceStarSingleThread",
+        doc="If true, run the STAR aligner with a single thread instead of the CPUs of its process label.  "
+            "This is a fallback in case multi-threaded STAR causes problems.  Default: false.",
+        tyype=YamlSchemaElementType.BOOLEAN),
 ]
 
 lstCbrbSchemaElements = [
