@@ -54,6 +54,10 @@ lstAlignmentSchemaElements = [
         doc="If true, run the STAR aligner with a single thread instead of the CPUs of its process label.  "
             "This is a fallback in case multi-threaded STAR causes problems.  Default: false.",
         tyype=YamlSchemaElementType.BOOLEAN),
+    YamlSchemaElement(
+        "runBqsr",
+        doc="If true, run base quality score recalibration (needs a dbSNP VCF in the reference).  Default: true.",
+        tyype=YamlSchemaElementType.BOOLEAN),
 ]
 
 lstCbrbSchemaElements = [
