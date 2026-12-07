@@ -56,7 +56,7 @@ lstAlignmentSchemaElements = [
         tyype=YamlSchemaElementType.BOOLEAN),
     YamlSchemaElement(
         "runBqsr",
-        doc="If true, run base quality score recalibration (needs a dbSNP VCF in the reference).  Default: false.",
+        doc="If true, run base quality score recalibration (needs a dbSNP VCF in the reference).  Default: true.",
         tyype=YamlSchemaElementType.BOOLEAN),
 ]
 
