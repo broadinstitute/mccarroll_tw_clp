@@ -1,11 +1,10 @@
 """Tools for handling yaml manifests, which are inputs to Launch* commands, and yaml properties files, which
 are produced by workflows to summarize analyses."""
-from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 import yaml
 
+from util import path_util
 from util.relative_path_util import RelativePathUtil
 
 
@@ -20,11 +19,9 @@ class YamlPropManifestUtil:
         return yaml_schema_element.name, yaml.safe_load(downstream_yaml_as_string)
 
     @staticmethod
-    def load(yaml_file: Path) -> Dict[str, Any]:
+    def load(yaml_file: str) -> Dict[str, Any]:
         """Load a yaml file and give it the right type."""
-        with open(yaml_file) as fh:
-            loaded = yaml.safe_load(fh)
-        return loaded if loaded is not None else {}
+        return path_util.load_yaml(yaml_file)
 
     @staticmethod
     def parse(yaml_string: str) -> Dict[str, Any]:
@@ -32,7 +29,7 @@ class YamlPropManifestUtil:
         return yaml.safe_load(yaml_string)
 
     @staticmethod
-    def absolutize_path_in_yaml(yaml_map: Dict[str, Any], element_name: Any, yaml_path: Path) -> Path:
+    def absolutize_path_in_yaml(yaml_map: Dict[str, Any], element_name: Any, yaml_path: str) -> str:
         """Convert a path stored in a yaml file that is relative to the location of the yaml file to an
         absolute path.
 
@@ -41,8 +38,8 @@ class YamlPropManifestUtil:
         :param yaml_path: path to yaml file
         :return: Value of element_name, converted from relative to directory containing yaml_path to absolute
         """
-        maybe_relative_path = Path(str(yaml_map[element_name.name]))
-        return RelativePathUtil.maybe_absolutize(maybe_relative_path, yaml_path.parent, strict=False)
+        maybe_relative_path = str(yaml_map[element_name.name])
+        return RelativePathUtil.maybe_absolutize(maybe_relative_path, path_util.parent_dir(yaml_path), strict=False)
 
     @staticmethod
     def descend(yaml_obj: Any, path: Sequence[Any]) -> List[Any]:

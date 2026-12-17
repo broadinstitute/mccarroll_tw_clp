@@ -1,4 +1,25 @@
 #!/usr/bin/env python3
+# MIT License
+#
+# Copyright 2026 Broad Institute
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
 """Launch a single-nucleus RNA-seq (snRNA) workflow cascade for each library in a DRAGEN run folder in Seqera cloud.
 """
 import argparse
@@ -6,15 +27,15 @@ import copy
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
+import util.path_util as path_util
 from clp.launch_sn_rna import LaunchSnRna
-from util.argparse_util import LaunchSnRnaError, gcs_path_type
 from manifest.constants import FASTQ_READ1, FASTQ_READ2
 from manifest.manifest_keys import libraries, libraryDefaults, SnRnaDragenManifestKey, library, experimentDate, rgsm
 from manifest.util.manifest_util import YamlManifestUtil
-import util.path_util as path_util
 from util import misc_util
+from util.argparse_util import LaunchSnRnaError, path_type
 
-_FASTQ_LIST_COLUMNS = ["RGSM", "Read1File", "Read2File"] # We don't care about columns "RGID", "RGLB", "Lane"
+_FASTQ_LIST_COLUMNS = ["RGSM", "Read1File", "Read2File"]  # We don't care about columns "RGID", "RGLB", "Lane"
 
 
 class LaunchSnRnaDragen(LaunchSnRna):
@@ -23,18 +44,17 @@ class LaunchSnRnaDragen(LaunchSnRna):
 
     def __init__(self) -> None:
         super().__init__()
-        self.manifests: List[Dict[str, Any]] = []
+        self.fastq_list_path: str = ""
         self.run_folder: str = ""
 
     def build_parser(self) -> argparse.ArgumentParser:
         parser = super().build_parser()
         parser.add_argument(
-            "--run-folder", type=gcs_path_type, metavar="GCS_PATH", required=True,
-            help="gs:// path to the Dragen run folder.")
+            "--run-folder", type=path_type, metavar="PATH", required=True,
+            help="Path to the Dragen run folder.")
         return parser
 
     def load_launch_state(self, args: argparse.Namespace) -> None:
-        self.load_metadata(args)
         super().load_launch_state(args)
         self.run_folder = args.run_folder.rstrip("/")
         self.fastq_list_path = f"{self.run_folder}/Reports/fastq_list.csv"
@@ -78,8 +98,9 @@ class LaunchSnRnaDragen(LaunchSnRna):
             manifest[FASTQ_READ1] = [f"{self.run_folder}/{read1}" for read1, _read2 in fastq_entries]
             manifest[FASTQ_READ2] = [f"{self.run_folder}/{read2}" for _read1, read2 in fastq_entries]
 
-    def get_manifests(self) -> List[Dict[str, Any]]:
-        return self.manifests
+    def get_manifest_label(self, manifest: Dict[str, Any]) -> str:
+        """Dragen launches one manifest per library, so name the library."""
+        return manifest.get(library.name, "")
 
     def load_fastq_list(self) -> Dict[str, List[Tuple[str, str]]]:
         """Load Reports/fastq_list.csv from the run folder, grouped by RGSM,
@@ -94,7 +115,11 @@ class LaunchSnRnaDragen(LaunchSnRna):
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    return LaunchSnRnaDragen().main(argv)
+    try:
+        return LaunchSnRnaDragen().main(argv)
+    except LaunchSnRnaError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

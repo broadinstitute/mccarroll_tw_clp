@@ -28,9 +28,8 @@ string, so a gs:// path is reported with its gs:// prefix.
 import csv
 import io
 import os
-import re
-from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from enum import StrEnum
+from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 # Quiet gRPC fork() messages:
 # - https://github.com/grpc/grpc/issues/37642#issuecomment-2401167865
@@ -39,23 +38,46 @@ os.environ.setdefault("GRPC_VERBOSITY", "NONE")
 import yaml
 from upath import UPath
 
-GCS_PATH_RE = re.compile(r"^gs://(?P<bucket>[^/]+)/(?P<blob>.+)$")
+
+class StorageBackend(StrEnum):
+    LOCAL = "local"
+    GCS = "gcs"
+
+    @property
+    def label(self) -> str:
+        return {
+            StorageBackend.LOCAL: "local/cluster file path (e.g. /broad/...)",
+            StorageBackend.GCS: "Google Cloud Storage URI (gs://...)",
+        }[self]
 
 
-def is_gcs_path(path: str) -> bool:
-    return bool(GCS_PATH_RE.match(path))
+def storage_backend(path: str) -> StorageBackend:
+    """Return the storage backend of a path, e.g. StorageBackend.GCS for a gs:// path."""
+    match UPath(path).protocol:
+        case "" | "file" | "local":
+            return StorageBackend.LOCAL
+        case "gs" | "gcs":
+            return StorageBackend.GCS
+        case _:
+            raise ValueError(f"Unsupported path '{path}'")
 
 
-def require_gcs_path(path: str) -> None:
-    """Raise an exception if path is not a gs:// path, e.g. because it will be read by a cloud workflow."""
-    if not is_gcs_path(path):
-        raise ValueError(f"not a gs:// path: '{path}'")
+def storage_backends(paths: Iterable[str]) -> List[StorageBackend]:
+    """Return a sorted list of unique storage backends for the given paths."""
+    return sorted(set(storage_backend(path) for path in paths))
 
 
-def gcs_bucket(path: str) -> str:
-    """Return the bucket name of a gs:// path."""
-    require_gcs_path(path)
-    return GCS_PATH_RE.match(path).group("bucket")
+def describe_backend_defaults(defaults: Mapping[StorageBackend, str]) -> str:
+    """Describe, for --help, a default path that depends on the storage backend of the inputs."""
+    return (f"Default: {defaults[StorageBackend.GCS]} for gs:// inputs, "
+            f"or {defaults[StorageBackend.LOCAL]} for local inputs.")
+
+
+def absolute(path: str) -> str:
+    """Return a relative local path as an absolute path.  Other paths are returned unchanged."""
+    if storage_backend(path) == StorageBackend.LOCAL:
+        return str(UPath(path).absolute())
+    return path
 
 
 def is_file(path: str) -> bool:
@@ -95,7 +117,7 @@ def read_text(path: str) -> str:
 
 
 def load_yaml(path: str) -> Dict[str, Any]:
-    """Read a yaml file and parse it into a dict."""
+    """Read a YAML file and parse it into a dict."""
     loaded = yaml.safe_load(read_text(path))
     if loaded is None:
         return {}
@@ -108,6 +130,7 @@ def load_yaml(path: str) -> Dict[str, Any]:
 def load_csv_rows(path: str, required_columns: Optional[Iterable[str]] = None) -> List[Dict[str, str]]:
     """Load a local or gs:// csv file into a list of dicts, one per row, keyed by column header.
 
+    :param path: CSV file path, which may be local or gs://.
     :param required_columns: if given, raise an exception if any of these columns is missing from the header.
     """
     reader = csv.DictReader(io.StringIO(read_text(path), newline=""))
@@ -121,9 +144,14 @@ def load_csv_rows(path: str, required_columns: Optional[Iterable[str]] = None) -
 def parent_dir(path: str) -> str:
     """Return the parent directory of path.  The parent of gs://bucket/x is gs://bucket."""
     parent = str(UPath(path).parent)
-    if is_gcs_path(path) and parent.endswith("/"):
+    if parent != "/":
         parent = parent.rstrip("/")
     return parent
+
+
+def basename(path: str) -> str:
+    """Return the basename of path, e.g. /a/b/c.txt -> c.txt, gs://bucket/dir/file -> file."""
+    return str(UPath(path).name)
 
 
 def join(base_path: str, *parts: str) -> str:
@@ -132,14 +160,58 @@ def join(base_path: str, *parts: str) -> str:
     return str(UPath(base_path).joinpath(*(part.lstrip("/") for part in parts)))
 
 
-def copy_file(local_path: str, dest_path: str) -> None:
-    """Copy a local file to dest_path, which may be local or gs://."""
-    UPath(dest_path).write_bytes(Path(local_path).read_bytes())
+def copy_file(src_path: str, dest_path: str) -> None:
+    """Copy a src_path to dest_path, which may be local or gs://."""
+    src = UPath(src_path)
+    dest = UPath(dest_path)
+    # mkdir(parents=True) on non-local paths might try to create a missing bucket.
+    if storage_backend(dest_path) == StorageBackend.LOCAL:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(src.read_bytes())
 
 
-def list_files(dir_path: str) -> List[str]:
-    """List the paths of all files under a directory, recursively."""
-    directory = UPath(dir_path)
-    # fs.find lists everything in one request on gs://, but returns paths without the protocol;
-    # with_segments restores it.
-    return [str(directory.with_segments(found)) for found in directory.fs.find(directory.path)]
+def glob(dir_path: str, pattern: str) -> List[str]:
+    """List the paths of all files matching a pattern in a directory."""
+    directory = UPath(dir_path.rstrip("/") + "/")
+    return [str(found) for found in directory.glob(pattern)]
+
+
+def is_parent_child(parent: str, child: str) -> bool:
+    """Return True if child is a subdirectory or file under parent, e.g. /a/b/c is a child of /a/b.
+    gs://bucket/dir/file is a child of gs://bucket/dir and gs://bucket/ but not of gs://bucket2/dir
+    """
+    if storage_backend(parent) != storage_backend(child):
+        return False
+    parent_path = parent.rstrip("/") + "/"
+    child_path = child.rstrip("/") + "/"
+    return child_path.startswith(parent_path)
+
+
+def resolve(path: str) -> str:
+    """Resolve a path to its canonical form, e.g. /a/b/../c -> /a/c."""
+    return str(UPath(path).resolve())
+
+
+def is_absolute(path: str) -> bool:
+    """Return True if path is absolute, e.g. /a/b or gs://bucket/dir/file."""
+    return UPath(path).is_absolute()
+
+
+def relpath(path: str, start: str) -> str:
+    """Return a relative path from start to path, e.g. relpath('/a/b/c', '/a') -> 'b/c'."""
+    path_storage_backend = storage_backend(path)
+    start_storage_backend = storage_backend(start)
+    if path_storage_backend != start_storage_backend:
+        raise ValueError(
+            f"Cannot compute relative path from '{start}' ({start_storage_backend}) to '{path}' ({path_storage_backend})")
+    if path_storage_backend == StorageBackend.LOCAL:
+        return os.path.relpath(path, start=start)
+    return str(UPath(path).relative_to(start))
+
+
+def normpath(path: str) -> str:
+    """Collapse redundant separators and up-level references so that A//B, A/B/, A/./B and A/foo/../B all become A/B.
+    Only applicable to local paths."""
+    if storage_backend(path) != StorageBackend.LOCAL:
+        return path
+    return os.path.normpath(path)

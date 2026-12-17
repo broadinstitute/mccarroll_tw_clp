@@ -1,19 +1,36 @@
 #!/usr/bin/env python3
+# MIT License
+#
+# Copyright 2026 Broad Institute
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
 """Write a tab-separated table of ELAB metrics to stdout, one row per cell_selection directory, for one or
-more library directories in Google Cloud Storage.
+more library directories in GCS or on a local filesystem.
 
 Cell selection directories are <libraryDir>/*/cbrb/*/cell_selection/*.
 """
 import argparse
 import csv
-import re
 import sys
 from typing import Dict, List
 
-import yaml
-
 from util import path_util
-from util.argparse_util import gcs_path_type
 
 COLUMNS = ["library", "nuclei", "reads_per_umi", "median_umis", "ambient_peak", "cell_selection"]
 METRICS_SUFFIX = ".cell_selection_assignments_summary.txt"
@@ -35,22 +52,16 @@ def library_name(library_dir: str) -> str:
 
 def find_cell_selection_dirs(library_dir: str) -> List[str]:
     """Return the sorted <libraryDir>/*/cbrb/*/cell_selection/* directories that contain a properties.yaml."""
-    prefix = library_dir.rstrip("/") + "/"
-    regex = re.compile("^" + re.escape(prefix) + r"[^/]+/cbrb/[^/]+/cell_selection/[^/]+(?=/properties\.yaml$)")
     dirs = set()
-    for path in path_util.list_files(library_dir):
-        match = regex.match(path)
-        if match:
-            dirs.add(match.group(0))
+    for path in path_util.glob(library_dir, "*/cbrb/*/cell_selection/*/properties.yaml"):
+        parent_dir = path_util.parent_dir(path)
+        dirs.add(parent_dir.rstrip("/") + "/")
     return sorted(dirs)
 
 
 def read_metrics(cell_selection_dir: str) -> Dict[str, str]:
     """Load the single data row of <library>.readQualityMetrics.txt in the cell selection directory."""
-    prefix = cell_selection_dir.rstrip("/") + "/"
-    metrics_paths = [path for path in path_util.list_files(cell_selection_dir)
-                     if path.startswith(prefix) and "/" not in path[len(prefix):]
-                     and path.endswith(METRICS_SUFFIX)]
+    metrics_paths = path_util.glob(cell_selection_dir, f"*{METRICS_SUFFIX}")
     if len(metrics_paths) != 1:
         raise Exception(f"expected exactly one *{METRICS_SUFFIX} in '{cell_selection_dir}', "
                         f"found {len(metrics_paths)}")
@@ -80,8 +91,8 @@ def make_rows(library_dir: str) -> List[Dict[str, str]]:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("library_dirs", nargs="+", type=gcs_path_type, metavar="LIBRARY_DIR",
-                        help="gs:// library directory")
+    parser.add_argument("library_dirs", nargs="+", metavar="LIBRARY_DIR",
+                        help="Library directory")
     args = parser.parse_args(argv)
 
     writer = csv.DictWriter(sys.stdout, fieldnames=COLUMNS, delimiter="\t", lineterminator="\n")
