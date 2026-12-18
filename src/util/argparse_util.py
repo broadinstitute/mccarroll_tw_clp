@@ -22,14 +22,13 @@
 # SOFTWARE.
 import argparse
 import re
-from pathlib import Path
 from typing import List, Optional, Tuple
 
 from util import path_util
 
 
 class LaunchSnRnaError(Exception):
-    """A user-facing problem with the launch arguments, manifest, or cloud metadata."""
+    """A user-facing problem with the launch arguments, manifest, or metadata."""
 
 
 class HiddenArguments:
@@ -67,23 +66,22 @@ class _ShowFullHelpAction(argparse.Action):
         parser.exit()
 
 
-# passed to the argparse `type` argument to validate that an argument is valid
-def gcs_path_type(value: str) -> str:
-    if not path_util.is_gcs_path(value):
-        raise argparse.ArgumentTypeError(f"not a gs:// path: '{value}'")
-    return value
-
-
 def email_type(value: str) -> str:
     if not EMAIL_RE.match(value):
         raise argparse.ArgumentTypeError(f"not a valid email address: '{value}'")
     return value
 
 
-def manifest_path_type(value: str) -> Path:
-    path = Path(value)
-    if not path.is_file():
-        raise argparse.ArgumentTypeError(f"manifest file not found: '{path}'")
+def path_type(value: str) -> str:
+    """A local or gs:// path.  A relative local path is made absolute, because the workflow does not run in the
+    current directory."""
+    return path_util.absolute(value)
+
+
+def manifest_path_type(value: str) -> str:
+    path = path_type(value)
+    if not path_util.is_file(path):
+        raise argparse.ArgumentTypeError(f"manifest file not found: '{value}'")
     return path
 
 

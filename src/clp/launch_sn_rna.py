@@ -1,26 +1,50 @@
 #!/usr/bin/env python3
-"""Launch the single-nucleus RNA-seq (snRNA) workflow cascade for a library in Seqera cloud.
+# MIT License
+#
+# Copyright 2026 Broad Institute
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+"""Launch the single-nucleus RNA-seq (snRNA) workflow cascade for a library in Seqera.
 """
 import argparse
+import getpass
 import os
 import sys
-import getpass
-from pathlib import Path
-from typing import Any, Dict, List, Optional
 import tempfile
+from typing import Any, Dict, List, Optional
 
 import yaml
 
-from manifest.util.documenter import TextYamlManifestDocumenter
-from manifest.util.manifest_util import YamlManifestUtil
-from manifest.enums import Stage, enum_names
-from manifest.manifest_keys import SnRnaManifestKey
 import util.path_util as path_util
 from manifest.constants import FASTQ_READ1, FASTQ_READ2
+from manifest.enums import Stage, enum_names
+from manifest.manifest_keys import SnRnaManifestKey
+from manifest.util.documenter import TextYamlManifestDocumenter
+from manifest.util.manifest_util import YamlManifestUtil
+from manifest.util.path_collector import collect_paths
 from util import misc_util, output_label_util
-from util.argparse_util import HiddenArguments, LaunchSnRnaError, gcs_path_type, email_type, manifest_path_type
+from util.argparse_util import HiddenArguments, LaunchSnRnaError, email_type, manifest_path_type, path_type
+from util.path_util import StorageBackend
+from util.project_metadata_util import PROJECT_METADATA_DEFAULTS, ProjectMetadata
+from util.reference_metadata_util import validateReference, getReferenceName, get_reference_parents
+from util.tenx_metadata_util import TENX_METADATA_DEFAULTS, TenxMetadata
 from util.tw_launch_util import add_tw_launch_arguments, build_tw_launch_command, run_tw_launch
-from util.reference_metadata_util import validateReference, getReferenceName
 
 _MODULE_DOC = __doc__
 
@@ -40,8 +64,11 @@ class LaunchSnRna:
 
     def __init__(self) -> None:
         self.manifest: Dict[str, Any] = {}
-        self.project_resources: Dict[str, Any] = {}
-        self.tenx_metadata: Dict[str, Any] = {}
+        self.manifests: List[Dict[str, Any]] = []
+        self.storage_backend: Optional[StorageBackend] = None
+        self.project_metadata: Optional[ProjectMetadata] = None
+        self.tower_workspace: Optional[str] = None
+        self.tenx_metadata: Optional[TenxMetadata] = None
         self.stages: List[str] = enum_names(Stage)
 
     def stage_index(self, stage: str) -> int:
@@ -74,7 +101,7 @@ class LaunchSnRna:
         hidden.add_help_full_argument(parser)
         parser.add_argument(
             "manifest", type=manifest_path_type, nargs="*",
-            help="Local yaml manifest file describing the libraries to process.  If more than one manifest file "
+            help="Yaml manifest file describing the libraries to process.  If more than one manifest file "
                  "is provided, they will be combined with earlier manifest files taking precedence if key collisions.")
         parser.add_argument(
             "--yaml", "-y", action="append", default=[], metavar="YAML",
@@ -85,20 +112,20 @@ class LaunchSnRna:
             "--project", required=True,
             help="Project name, used to look up project resources in the project metadata file.")
         parser.add_argument(
-            "--project-metadata", type=gcs_path_type, metavar="GCS_PATH",
-            default="gs://mccarroll_scrnaseq_standard/metadata/project/project_metadata.yaml",
-            help="gs:// path to a yaml file containing project resources, keyed by project name. Default: %(default)s)")
+            "--project-metadata", metavar="PATH",
+            help="Optional. Override path to a yaml file containing project resources, keyed by project name.  "
+                 + path_util.describe_backend_defaults(PROJECT_METADATA_DEFAULTS))
         parser.add_argument(
-            "--tenx-metadata", type=gcs_path_type, metavar="GCS_PATH",
-            default='gs://mccarroll_scrnaseq_standard/metadata/10X/10X_version_metadata.yaml',
-            help="gs:// path to a yaml file containing 10X chemistry version metadata. Default: %(default)s)")
+            "--tenx-metadata", metavar="PATH",
+            help="Optional. Override path to a yaml file containing 10X chemistry version metadata.  "
+                 + path_util.describe_backend_defaults(TENX_METADATA_DEFAULTS))
         parser.add_argument(
             "--email", type=email_type, metavar="EMAIL",
             default=f"{getpass.getuser()}@broadinstitute.org",
             help="Email address of the user launching this workflow. Default: %(default)s)")
         parser.add_argument(
-            "--output-dir", type=gcs_path_type, metavar="GCS_PATH",
-            help="gs:// path under which workflow outputs will be written. Default: determined based on project and library")
+            "--output-dir", type=path_type, metavar="PATH",
+            help="Path under which workflow outputs will be written. Default: determined based on project and library")
         parser.add_argument(
             "--stop-at", choices=enum_names(Stage), metavar="STAGE",
             help="Optional. Stop the pipeline(s) after this stage. Must be one of: %(choices)s.")
@@ -106,22 +133,11 @@ class LaunchSnRna:
         parser.add_argument("--allow-overwrite", "-f", action="store_true", default=False,
                             help="Allow overwriting existing output directories. Default: %(default)s")
         parser.add_argument("--verbose", "-v", action="store_true", default=False)
-        parser.add_argument("--dry-run", action="store_true",default=False,help="Don't actually run the workflow")
+        parser.add_argument("--dry-run", action="store_true", default=False, help="Don't actually run the workflow")
         return parser
 
     def parse_args(self, argv: Optional[List[str]] = None) -> argparse.Namespace:
         return self.build_parser().parse_args(argv)
-
-    @staticmethod
-    def load_manifest(manifest_path: Path) -> Dict[str, Any]:
-        with open(manifest_path) as fh:
-            loaded = yaml.safe_load(fh)
-        if loaded is None:
-            return {}
-        if not isinstance(loaded, dict):
-            raise LaunchSnRnaError(
-                f"expected a yaml mapping in manifest '{manifest_path}', found {type(loaded).__name__}")
-        return loaded
 
     @staticmethod
     def parse_yaml_string(yaml_string: str) -> Dict[str, Any]:
@@ -136,14 +152,14 @@ class LaunchSnRna:
                 f"expected a yaml mapping in --yaml string '{yaml_string}', found {type(loaded).__name__}")
         return loaded
 
-    def load_and_combine_manifests(self, manifest_paths: List[Path], yaml_strings: Optional[List[str]] = None
+    def load_and_combine_manifests(self, manifest_paths: List[str], yaml_strings: Optional[List[str]] = None
                                    ) -> Dict[str, Any]:
         """Load each yaml manifest in order and merge them into one, with the earlier manifest taking precedence
         in the event of collisions.  Then apply each yaml string in order, with each taking precedence over the
         manifests and over any earlier yaml strings."""
         combined: Dict[str, Any] = {}
         for manifest_path in manifest_paths:
-            manifest = self.load_manifest(manifest_path)
+            manifest = path_util.load_yaml(manifest_path)
             combined = YamlManifestUtil.project_defaults(combined, manifest)
         for yaml_string in yaml_strings or []:
             combined = YamlManifestUtil.project_defaults(self.parse_yaml_string(yaml_string), combined)
@@ -151,51 +167,29 @@ class LaunchSnRna:
         # which often has no parameters.
         return combined
 
-    @staticmethod
-    def resolve_project_resources(project_metadata: Dict[str, Any], project: str) -> Dict[str, Any]:
-        if project not in project_metadata:
-            raise LaunchSnRnaError(f"project '{project}' not found in project metadata")
-        resources = project_metadata[project]
-        if not isinstance(resources, dict):
-            raise LaunchSnRnaError(
-                f"expected a yaml mapping for project '{project}', found {type(resources).__name__}")
-        return resources
-
-    @staticmethod
-    def get_tenx_metadata(tenx_version: str, tenx_metadata: Dict[str, Any]) -> Dict[str, Any]:
-        """find 10X version in tenx_metadata dictionary, and return that sub-dictionary."""
-        if tenx_version not in tenx_metadata:
-            raise LaunchSnRnaError(
-                f"10X chemistry version(s) not found in 10X metadata: {tenx_version}")
-        return tenx_metadata[tenx_version]
-
-    @staticmethod
-    def load_project_metadata(gcs_path: str) -> Dict[str, Any]:
-        project_metadata = path_util.load_yaml(gcs_path)
-        lstProjects = project_metadata['projects']
-        # Convert the list of projects into a dictionary in which the key is the value of the 'name' element of each sub-dictionary
-        dctProjects = {dctProject['name']: dctProject for dctProject in lstProjects}
-
-        return dctProjects
-
-    @staticmethod
-    def load_tenx_metadata(gcs_path: str) -> Dict[str, Any]:
-        tenx_metadata = path_util.load_yaml(gcs_path)
-        # Convert the list of tenx metadata into a dictionary in which the key is the value of the 'version10X' element of each sub-dictionary
-        dctTenxMetadata = {dctTenx['version10X']: dctTenx for dctTenx in tenx_metadata['versions']}
-        return dctTenxMetadata
-
     def load_metadata(self, args: argparse.Namespace) -> None:
-        self.project_metadata = self.load_project_metadata(args.project_metadata)
-        self.tenx_metadata = self.load_tenx_metadata(args.tenx_metadata)
+        if not self.storage_backend:
+            raise RuntimeError("storage_backend must be set before calling load_metadata()")
+        self.project_metadata = ProjectMetadata.from_yaml(args.project_metadata, self.storage_backend)
+        self.tenx_metadata = TenxMetadata.from_yaml(args.tenx_metadata, self.storage_backend)
 
     def load_launch_state(self, args: argparse.Namespace) -> None:
         self.manifest = self.load_and_combine_manifests(args.manifest, args.yaml)
         self.manifests = [self.manifest]
-        self.project_resources = self.resolve_project_resources(self.project_metadata, args.project)
 
     def get_manifests(self) -> List[Dict[str, Any]]:
         return self.manifests
+
+    def get_project(self, args: argparse.Namespace) -> str:
+        return args.project
+
+    def get_tower_workspace(self, args: argparse.Namespace) -> str:
+        project = self.get_project(args)
+        if not self.project_metadata:
+            raise RuntimeError("Project metadata must be loaded before getting the tower workspace.")
+        tower_workspace = self.tower_workspace or self.project_metadata.tower_workspace(project)
+        self.tower_workspace = tower_workspace
+        return tower_workspace
 
     def getRunName(self, manifest: Dict[str, Any]) -> str:
         """Return a run name based on the experiment date and library name."""
@@ -231,7 +225,7 @@ class LaunchSnRna:
             elif 'mmc_label' in manifest:
                 outputSubDir = outputSubDir + "/mmc/" + manifest['mmc_label']
         elif startAtIndex == self.stage_index(Stage.mmc.name):
-            if  'mmc_label' not in manifest:
+            if 'mmc_label' not in manifest:
                 raise LaunchSnRnaError("Unpossible! mmc_label not in manifest when starting at mmc stage")
             outputSubDir = outputSubDir + "/mmc/" + manifest['mmc_label']
         return outputSubDir
@@ -257,13 +251,24 @@ class LaunchSnRna:
 
     def launch_manifest(self, manifest: Dict[str, Any], args: argparse.Namespace) -> None:
         self.force_lists(manifest)
-        manifest.update(self.get_tenx_metadata(manifest['version10X'], self.tenx_metadata))
+        if not self.project_metadata:
+            raise RuntimeError("Project metadata must be loaded before launching a manifest.")
+        if not self.storage_backend:
+            raise RuntimeError("Storage backend must be set before launching a manifest.")
+        if not self.tenx_metadata:
+            raise RuntimeError("10X metadata must be loaded before launching a manifest.")
+        manifest.update(self.tenx_metadata.get_tenx_metadata(manifest['version10X']))
         output_label_util.add_output_labels(manifest)
         runName = self.getRunName(manifest)
         if args.output_dir:
             outdir = args.output_dir
+            if path_util.storage_backend(outdir) != self.storage_backend:
+                raise LaunchSnRnaError(
+                    f"Output directory '{outdir}' is not on the same storage backend as the manifest paths ({self.storage_backend})"
+                )
         else:
-            outdir = f"gs://{self.project_resources['standard_bucket']}/{self.project_resources['name']}/{runName}"
+            project = self.get_project(args)
+            outdir = f"{self.project_metadata.analysis_dir(project, self.storage_backend)}/{runName}"
         manifest['outdir'] = outdir
         manifest['email'] = args.email
         start_at = manifest.get('start_at', Stage.beginning.name)
@@ -281,7 +286,8 @@ class LaunchSnRna:
         for fastq in manifest[FASTQ_READ1] + manifest[FASTQ_READ2]:
             path_util.require_file(fastq)
         if 'reference' in manifest:
-            validateReference(manifest['reference'])
+            validateReference(manifest['reference'], self.storage_backend)
+        manifest['referenceParents'] = get_reference_parents(self.storage_backend)
         outputSubDir = self.get_output_subdirectory(manifest)
         self.check_preexisting(manifest, args.allow_overwrite, outputSubDir)
         params_yaml = tempfile.mkstemp(suffix=".yaml", prefix=manifest['library'] + '.', text=True)
@@ -292,24 +298,58 @@ class LaunchSnRna:
         if runName[0].isdigit():
             runName = 'x' + runName
         lstCommandLine = build_tw_launch_command(
-            args, self.project_resources['tower_workspace'], params_yaml[1], runName, outdir)
+            args, self.get_tower_workspace(args), params_yaml[1], runName, outdir)
         run_tw_launch(lstCommandLine, args)
+
+    def get_manifest_label(self, manifest: Dict[str, Any]) -> str:
+        """Short label for telling this manifest apart from the others in messages.  Empty when there is
+        nothing to distinguish, as when only one manifest is launched.  Subclasses that launch several
+        manifests override this."""
+        return ""
+
+    def validate_manifest_storage_backends(self) -> None:
+        """Raise if the paths in the manifests to be launched mix storage backends, e.g. gs:// and local.
+        The manifests are expected to be already combined into self.manifests with the SnRnaManifestKey root elements.
+        Sets the storage backend if there is one."""
+        by_storage_backend: Dict[StorageBackend, List[str]] = {}
+        for manifest in self.get_manifests():
+            label = self.get_manifest_label(manifest)
+            prefix = f"{label}: " if label else ""
+            for location, path in collect_paths(manifest, SnRnaManifestKey.root_elements()):
+                paths = by_storage_backend.setdefault(path_util.storage_backend(path), [])
+                paths.append(f"{prefix}{location}={path}")
+        if len(by_storage_backend) == 0:
+            raise LaunchSnRnaError("Expected at least one path in the manifest, but found none.")
+        if len(by_storage_backend) > 1:
+            details = []
+            for storage_backend, paths in by_storage_backend.items():
+                path_details = "\n  - ".join(paths)
+                storage_backend_details = f"{storage_backend.label}:\n  - {path_details}"
+                details.append(storage_backend_details)
+            detail = "\n".join(details)
+            raise LaunchSnRnaError(f"manifest paths must all be the same type, but found a mix:\n{detail}")
+        self.storage_backend = next(iter(by_storage_backend.keys()))
 
     def main(self, argv: Optional[List[str]] = None) -> int:
         args = self.parse_args(argv)
-        self.load_metadata(args)
         self.load_launch_state(args)
         errors = self.manifest_key_class.validate_manifest(self.manifest)
         if errors:
             print("Errors parsing manifest:\n" + "\n".join(errors), file=sys.stderr)
             return 1
+        self.validate_manifest_storage_backends()
+        self.load_metadata(args)
         for manifest in self.get_manifests():
             self.launch_manifest(manifest, args)
         return 0
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    return LaunchSnRna().main(argv)
+    try:
+        return LaunchSnRna().main(argv)
+    except LaunchSnRnaError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
