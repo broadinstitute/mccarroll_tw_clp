@@ -20,6 +20,7 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+import argparse
 from typing import Any, Optional, Self
 
 from util import path_util
@@ -29,6 +30,17 @@ PROJECT_METADATA_DEFAULTS = {
     StorageBackend.GCS: "gs://mccarroll_scrnaseq_standard/metadata/project/project_metadata.yaml",
     StorageBackend.LOCAL: "/broad/mccarroll/software/metadata/projects/project_metadata.yaml",
 }
+
+
+def add_project_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add --project and --project-metadata, read by ProjectMetadata.from_yaml() and the lookups on its result."""
+    parser.add_argument(
+        "--project", required=True,
+        help="Project name, used to look up project resources in the project metadata file.")
+    parser.add_argument(
+        "--project-metadata", metavar="PATH",
+        help="Optional. Override path to a yaml file containing project resources, keyed by project name.  "
+             + path_util.describe_backend_defaults(PROJECT_METADATA_DEFAULTS))
 
 
 class ProjectMetadata:

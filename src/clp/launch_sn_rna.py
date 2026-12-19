@@ -24,9 +24,7 @@
 """
 import argparse
 import getpass
-import os
 import sys
-import tempfile
 from typing import Any, Dict, List, Optional
 
 import yaml
@@ -39,12 +37,14 @@ from manifest.util.documenter import TextYamlManifestDocumenter
 from manifest.util.manifest_util import YamlManifestUtil
 from manifest.util.path_collector import collect_paths
 from util import misc_util, output_label_util
-from util.argparse_util import HiddenArguments, LaunchSnRnaError, email_type, manifest_path_type, path_type
+from util.argparse_util import (HiddenArguments, LaunchSnRnaError, add_allow_overwrite_argument,
+                                check_preexisting_directory, email_type, file_type, path_type)
 from util.path_util import StorageBackend
-from util.project_metadata_util import PROJECT_METADATA_DEFAULTS, ProjectMetadata
+from util.project_metadata_util import ProjectMetadata, add_project_arguments
 from util.reference_metadata_util import validateReference, getReferenceName, get_reference_parents
 from util.tenx_metadata_util import TENX_METADATA_DEFAULTS, TenxMetadata
-from util.tw_launch_util import add_tw_launch_arguments, build_tw_launch_command, run_tw_launch
+from util.tw_launch_util import (add_tw_launch_arguments, build_tw_launch_command, run_tw_launch, tw_run_name,
+                                 write_params_yaml)
 
 _MODULE_DOC = __doc__
 
@@ -100,7 +100,7 @@ class LaunchSnRna:
         hidden = HiddenArguments()
         hidden.add_help_full_argument(parser)
         parser.add_argument(
-            "manifest", type=manifest_path_type, nargs="*",
+            "manifest", type=file_type, nargs="*",
             help="Yaml manifest file describing the libraries to process.  If more than one manifest file "
                  "is provided, they will be combined with earlier manifest files taking precedence if key collisions.")
         parser.add_argument(
@@ -108,13 +108,7 @@ class LaunchSnRna:
             help="Yaml string (e.g. --yaml 'cbrbArgs: foo') applied on top of the manifest(s).  May be specified "
                  "more than once.  Yaml strings take precedence over the manifest(s), and later --yaml strings "
                  "take precedence over earlier ones.")
-        parser.add_argument(
-            "--project", required=True,
-            help="Project name, used to look up project resources in the project metadata file.")
-        parser.add_argument(
-            "--project-metadata", metavar="PATH",
-            help="Optional. Override path to a yaml file containing project resources, keyed by project name.  "
-                 + path_util.describe_backend_defaults(PROJECT_METADATA_DEFAULTS))
+        add_project_arguments(parser)
         parser.add_argument(
             "--tenx-metadata", metavar="PATH",
             help="Optional. Override path to a yaml file containing 10X chemistry version metadata.  "
@@ -130,10 +124,7 @@ class LaunchSnRna:
             "--stop-at", choices=enum_names(Stage), metavar="STAGE",
             help="Optional. Stop the pipeline(s) after this stage. Must be one of: %(choices)s.")
         add_tw_launch_arguments(parser, hidden, self.default_pipeline, self.default_revision)
-        parser.add_argument("--allow-overwrite", "-f", action="store_true", default=False,
-                            help="Allow overwriting existing output directories. Default: %(default)s")
-        parser.add_argument("--verbose", "-v", action="store_true", default=False)
-        parser.add_argument("--dry-run", action="store_true", default=False, help="Don't actually run the workflow")
+        add_allow_overwrite_argument(parser)
         return parser
 
     def parse_args(self, argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -232,22 +223,13 @@ class LaunchSnRna:
 
     def check_preexisting(self, manifest: Dict[str, Any], allow_overwrite: bool, outputSubDir: str) -> None:
         """Check if the output directory already exists. If it does and --allow-overwrite is not set, raise an error."""
-        self.check_preexisting_directory(allow_overwrite, outputSubDir)
+        check_preexisting_directory(allow_overwrite, outputSubDir)
         start_at = manifest.get('start_at', Stage.beginning.name)
         startAtIndex = self.stage_index(start_at)
         if startAtIndex == self.stage_index(Stage.dropulation.name) and 'mmc_label' in manifest:
             # mmc and dropulation are unusual in that one is not nested in the other, so go up 2 levels from outputSubDir to check for the mmc directory
             dirToCheck = path_util.parent_dir(path_util.parent_dir(outputSubDir))
-            self.check_preexisting_directory(allow_overwrite, dirToCheck + "/mmc/" + manifest['mmc_label'])
-
-    def check_preexisting_directory(self, allow_overwrite: bool, dirToCheck):
-        if path_util.exists(dirToCheck):
-            if not allow_overwrite:
-                raise LaunchSnRnaError(
-                    f"Output directory '{dirToCheck}' already exists. Use --allow-overwrite to overwrite.")
-            else:
-                print(f"Warning: Output directory '{dirToCheck}' already exists and will be overwritten.",
-                      file=sys.stderr)
+            check_preexisting_directory(allow_overwrite, dirToCheck + "/mmc/" + manifest['mmc_label'])
 
     def launch_manifest(self, manifest: Dict[str, Any], args: argparse.Namespace) -> None:
         self.force_lists(manifest)
@@ -290,15 +272,10 @@ class LaunchSnRna:
         manifest['referenceParents'] = get_reference_parents(self.storage_backend)
         outputSubDir = self.get_output_subdirectory(manifest)
         self.check_preexisting(manifest, args.allow_overwrite, outputSubDir)
-        params_yaml = tempfile.mkstemp(suffix=".yaml", prefix=manifest['library'] + '.', text=True)
-        with os.fdopen(params_yaml[0], "w") as f:
-            yaml.safe_dump(manifest, f, default_flow_style=False, sort_keys=False)
-        if args.verbose:
-            print("Wrote manifest to " + params_yaml[1])
-        if runName[0].isdigit():
-            runName = 'x' + runName
+        params_yaml = write_params_yaml(manifest, manifest['library'], args.verbose)
+        runName = tw_run_name(runName)
         lstCommandLine = build_tw_launch_command(
-            args, self.get_tower_workspace(args), params_yaml[1], runName, outdir)
+            args, self.get_tower_workspace(args), params_yaml, runName, outdir)
         run_tw_launch(lstCommandLine, args)
 
     def get_manifest_label(self, manifest: Dict[str, Any]) -> str:

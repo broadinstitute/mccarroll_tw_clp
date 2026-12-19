@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+# MIT License
+#
+# Copyright 2026 Broad Institute
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+"""Launch any Nextflow pipeline on GitHub in Seqera cloud, in the workspace and compute environment of a project.
+"""
+import argparse
+import getpass
+import sys
+from typing import Any, Dict, List, Optional
+
+import util.path_util as path_util
+from util.argparse_util import (HiddenArguments, LaunchSnRnaError, add_allow_overwrite_argument,
+                                check_preexisting_directory, file_type, optional_email_type, path_type)
+from util.github_util import GitHubPipeline, GitHubUrl, is_commit_hash
+from util.project_metadata_util import ProjectMetadata, add_project_arguments
+from util.tw_launch_util import (add_tw_launch_arguments, build_tw_launch_command, run_tw_launch, tw_run_name,
+                                 tw_run_name_type, write_params_yaml)
+
+_MODULE_DOC = __doc__
+
+
+class LaunchGitHub:
+    """Launches a Nextflow pipeline on GitHub in Seqera cloud."""
+
+    prog_description = _MODULE_DOC
+
+    def build_parser(self) -> argparse.ArgumentParser:
+        parser = argparse.ArgumentParser(description=self.prog_description)
+        hidden = HiddenArguments()
+        hidden.add_help_full_argument(parser)
+        parser.add_argument(
+            "pipeline", metavar="URL",
+            help="GitHub URL of the pipeline to launch: the repository, or a link to a .nf file in it.  "
+                 "A link runs that file at that branch, tag or commit, with the nextflow_schema.json next to it if "
+                 "there is one.")
+        parser.add_argument(
+            "--params", "-p", type=file_type, metavar="PATH",
+            help="Optional. YAML or JSON file of pipeline parameters, either a local file or a gs:// path.  "
+                 "Default: the pipeline's default params.")
+        parser.add_argument(
+            "--email", type=optional_email_type, metavar="EMAIL",
+            default=f"{getpass.getuser()}@broadinstitute.org",
+            help="Email address of the user launching this workflow, passed to the pipeline as the 'email' parameter.  "
+                 "Not passed if the params already set an email, or with --email '' or --email null.  "
+                 "Default: %(default)s")
+        add_project_arguments(parser)
+        parser.add_argument(
+            "--output-dir", type=path_type, metavar="PATH", required=True,
+            help="Path under which workflow outputs will be written.  "
+                 "A gs:// path runs in Google Batch and a local path runs in UGER.")
+        parser.add_argument(
+            "--name", type=tw_run_name_type, metavar="NAME",
+            help="Optional. Name of the run.  Default: from the workflow name in the URL.")
+        add_tw_launch_arguments(parser, hidden, default_pipeline=None, default_revision=None)
+        add_allow_overwrite_argument(parser)
+        return parser
+
+    def parse_args(self, argv: Optional[List[str]] = None) -> argparse.Namespace:
+        return self.build_parser().parse_args(argv)
+
+    @staticmethod
+    def check_ref_conflict(args: argparse.Namespace) -> None:
+        """Raise if the URL names a branch, tag or commit and so do --revision or --commit-id.
+        Only parses the URL, so this fails before any call to GitHub."""
+        url = GitHubUrl.parse(args.pipeline)
+        if url.ref and (args.revision or args.commit_id):
+            raise LaunchSnRnaError(
+                f"The URL already names '{url.ref}'.  Don't also use --revision or --commit-id, "
+                f"or use the repository URL {url.repo_url} instead.")
+
+    @staticmethod
+    def apply_ref(pipeline: GitHubPipeline, args: argparse.Namespace) -> None:
+        """Set --revision or --commit-id from the branch, tag or commit in the URL, if any.
+        Expands a short args.commit_id to the full commit ID if needed.
+        Call check_ref_conflict() first."""
+        if pipeline.ref:
+            args.revision = pipeline.revision
+            args.commit_id = pipeline.commit_id
+        elif args.commit_id:
+            if not is_commit_hash(args.commit_id):
+                raise LaunchSnRnaError(
+                    f"--commit-id must be a commit hash of 7 to 40 hex digits, found '{args.commit_id}'.  "
+                    f"Use --revision for a branch or tag.")
+            args.commit_id = pipeline.full_commit(args.commit_id, args.verbose)
+
+    @staticmethod
+    def load_params(params_path: str) -> Dict[str, Any]:
+        """Load a .json params file as JSON, and any other as YAML.  YAML is not an exact superset of JSON."""
+        if params_path.lower().endswith(".json"):
+            return path_util.load_json(params_path)
+        return path_util.load_yaml(params_path)
+
+    def write_params(
+            self,
+            params_path: Optional[str],
+            email: Optional[str],
+            output_dir: str,
+            run_name: str,
+            verbose: int,
+    ) -> str:
+        """Copy the params to a local temp file and set common parameters. Return the temp file's path."""
+        params = self.load_params(params_path) if params_path else {}
+        if email and 'email' not in params:
+            params['email'] = email
+        outdir = params.get('outdir')
+        if outdir is None:
+            params['outdir'] = output_dir
+        elif str(outdir).rstrip("/") != output_dir.rstrip("/"):
+            print(f"Warning: the params set outdir to '{outdir}', but --output-dir is '{output_dir}'.  "
+                  f"The pipeline will write to the outdir, while Seqera lists the run's outputs from --output-dir.",
+                  file=sys.stderr)
+        return write_params_yaml(params, run_name, verbose)
+
+    def main(self, argv: Optional[List[str]] = None) -> int:
+        args = self.parse_args(argv)
+        self.check_ref_conflict(args)
+        pipeline = GitHubPipeline.from_url(args.pipeline, args.verbose)
+        self.apply_ref(pipeline, args)
+        args.pipeline = pipeline.repo_url
+        check_preexisting_directory(args.allow_overwrite, args.output_dir)
+        storage_backend = path_util.storage_backend(args.output_dir)
+        project_metadata = ProjectMetadata.from_yaml(args.project_metadata, storage_backend)
+        tower_workspace = project_metadata.tower_workspace(args.project)
+        schema_name = pipeline.find_schema_name(args.verbose)
+        run_name = args.name or tw_run_name(pipeline.name)
+        params_yaml = self.write_params(args.params, args.email, args.output_dir, run_name, args.verbose)
+        command = build_tw_launch_command(
+            args, tower_workspace, params_yaml, run_name, args.output_dir, pipeline.main_script, schema_name)
+        run_tw_launch(command, args)
+        return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    try:
+        return LaunchGitHub().main(argv)
+    except LaunchSnRnaError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

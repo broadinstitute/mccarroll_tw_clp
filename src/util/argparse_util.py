@@ -22,13 +22,11 @@
 # SOFTWARE.
 import argparse
 import re
+import sys
 from typing import List, Optional, Tuple
 
 from util import path_util
-
-
-class LaunchSnRnaError(Exception):
-    """A user-facing problem with the launch arguments, manifest, or metadata."""
+from util.errors import LaunchSnRnaError
 
 
 class HiddenArguments:
@@ -72,17 +70,42 @@ def email_type(value: str) -> str:
     return value
 
 
+def optional_email_type(value: str) -> Optional[str]:
+    """An email address, or '' or 'null' for none."""
+    if value in ("", "null"):
+        return None
+    return email_type(value)
+
+
 def path_type(value: str) -> str:
     """A local or gs:// path.  A relative local path is made absolute, because the workflow does not run in the
     current directory."""
     return path_util.absolute(value)
 
 
-def manifest_path_type(value: str) -> str:
+def file_type(value: str) -> str:
+    """An existing file."""
     path = path_type(value)
     if not path_util.is_file(path):
-        raise argparse.ArgumentTypeError(f"manifest file not found: '{value}'")
+        raise argparse.ArgumentTypeError(f"file not found: '{value}'")
     return path
+
+
+def add_allow_overwrite_argument(parser: argparse.ArgumentParser) -> None:
+    """Add --allow-overwrite, read by check_preexisting_directory()."""
+    parser.add_argument("--allow-overwrite", "-f", action="store_true", default=False,
+                        help="Allow overwriting existing output directories. Default: %(default)s")
+
+
+def check_preexisting_directory(allow_overwrite: bool, dir_to_check: str) -> None:
+    """If the output directory already exists, raise an error, or with --allow-overwrite print a warning."""
+    if path_util.exists(dir_to_check):
+        if not allow_overwrite:
+            raise LaunchSnRnaError(
+                f"Output directory '{dir_to_check}' already exists. Use --allow-overwrite to overwrite.")
+        else:
+            print(f"Warning: Output directory '{dir_to_check}' already exists and will be overwritten.",
+                  file=sys.stderr)
 
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")

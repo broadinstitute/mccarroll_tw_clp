@@ -27,6 +27,7 @@ string, so a gs:// path is reported with its gs:// prefix.
 """
 import csv
 import io
+import json
 import os
 from enum import StrEnum
 from typing import Any, Dict, Iterable, List, Mapping, Optional
@@ -37,6 +38,8 @@ os.environ.setdefault("GRPC_VERBOSITY", "NONE")
 
 import yaml
 from upath import UPath
+
+from util.errors import LaunchSnRnaError
 
 
 class StorageBackend(StrEnum):
@@ -118,12 +121,27 @@ def read_text(path: str) -> str:
 
 def load_yaml(path: str) -> Dict[str, Any]:
     """Read a YAML file and parse it into a dict."""
-    loaded = yaml.safe_load(read_text(path))
+    try:
+        loaded = yaml.safe_load(read_text(path))
+    except yaml.YAMLError as e:
+        raise LaunchSnRnaError(f"could not parse yaml at '{path}': {e}") from None
     if loaded is None:
         return {}
     if not isinstance(loaded, dict):
-        raise Exception(
+        raise LaunchSnRnaError(
             f"expected a yaml mapping at '{path}', found {type(loaded).__name__}")
+    return loaded
+
+
+def load_json(path: str) -> Dict[str, Any]:
+    """Read a JSON file and parse it into a dict."""
+    try:
+        loaded = json.loads(read_text(path))
+    except json.JSONDecodeError as e:
+        raise LaunchSnRnaError(f"could not parse json at '{path}': {e}") from None
+    if not isinstance(loaded, dict):
+        raise LaunchSnRnaError(
+            f"expected a json object at '{path}', found {type(loaded).__name__}")
     return loaded
 
 

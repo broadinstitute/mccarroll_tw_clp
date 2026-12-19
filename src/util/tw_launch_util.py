@@ -24,18 +24,37 @@
 import argparse
 import json
 import os
+import re
 import subprocess
+import sys
 import tempfile
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
+import yaml
 
 from util import path_util
 from util.argparse_util import HiddenArguments, path_type
+from util.errors import LaunchSnRnaError
 from util.path_util import StorageBackend
+
+# Seqera run name validation.
+# Based on:
+#  - https://github.com/nextflow-io/nextflow/blob/v26.10.8/modules/nf-cli-v1/src/main/groovy/nextflow/cli/CmdRun.groovy#L68
+#  - https://github.com/nextflow-io/nextflow/blob/v26.10.8/modules/nf-cli-v1/src/main/groovy/nextflow/cli/CmdRun.groovy#L552-L555
+_TW_RUN_NAME_MAX_LENGTH = 80
+_TW_RUN_NAME_RE = re.compile(r"[A-Za-z](?:[A-Za-z0-9]|[-_](?=[A-Za-z0-9])){0,79}")
+# Nextflow also rejects this name, which refers to the last run
+_TW_RUN_NAME_RESERVED = "last"
+_TW_RUN_NAME_INVALID_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_TW_RUN_NAME_SEPARATORS_RE = re.compile(r"([-_])[-_]+")
 
 COMPUTE_ENV_PREFIXES = {
     StorageBackend.GCS: "Google_Batch_Compute",
     StorageBackend.LOCAL: "UGER_Compute",
 }
+
+TOWER_ACCESS_TOKEN_ENV = "TOWER_ACCESS_TOKEN"
+_warned_missing_tower_access_token = False
 
 _compute_env_suffixes_by_workspace: dict[str, str] = {}
 _nextflow_config_files_by_workspace_and_compute_env: dict[Tuple[str, str], Optional[str]] = {}
@@ -44,23 +63,32 @@ _nextflow_config_files_by_workspace_and_compute_env: dict[Tuple[str, str], Optio
 def add_tw_launch_arguments(
         parser: argparse.ArgumentParser,
         hidden: HiddenArguments,
-        default_pipeline: str,
-        default_revision: str,
+        default_pipeline: Optional[str],
+        default_revision: Optional[str],
         default_nextflow_version: str = "26.10",
         default_syntax_parser: str = "v2",
         default_workspace_secrets: str = "SENDGRID_API_KEY",
 ) -> None:
     """Add the options that control how the workflow is launched with `tw launch`.
 
-    Most users never need these, so they are hidden from --help and only shown by --help-full."""
+    --verbose and --dry-run are shown by --help, since the functions here read them.  The other options are needed
+    by few users, so they are hidden from --help and only shown by --help-full.
+
+    With no default_pipeline, --pipeline is not added, and the caller must add an argument with dest "pipeline".
+    With no default_revision, `tw` runs the pipeline's default branch."""
+    parser.add_argument("--verbose", "-v", action="count", default=0,
+                        help="Print more details.  Repeat for even more, e.g. -vv.")
+    parser.add_argument("--dry-run", action="store_true", default=False, help="Don't actually run the workflow")
     group = parser.add_argument_group("tw launch options")
-    hidden.add_argument(
-        group, "--pipeline", default=default_pipeline,
-        help="Nextflow pipeline to invoke: a GitHub URL, or the name of a pipeline in the workspace Launchpad.  "
-             "Default: %(default)s")
+    if default_pipeline:
+        hidden.add_argument(
+            group, "--pipeline", default=default_pipeline,
+            help="Nextflow pipeline to invoke: a GitHub URL, or the name of a pipeline in the workspace Launchpad.  "
+                 "Default: %(default)s")
+    revision_default_help = "%(default)s" if default_revision else "the pipeline's default branch"
     hidden.add_argument(
         group, "--revision", "-r", default=default_revision, metavar="REVISION",
-        help="Git branch or tag of the pipeline to run.  Default: %(default)s")
+        help=f"Git branch or tag of the pipeline to run.  Default: {revision_default_help}")
     hidden.add_argument(
         group, "--commit-id", metavar="COMMIT",
         help="Optional. Pin the pipeline to this git commit hash, e.g. to reproduce an earlier run.")
@@ -69,7 +97,8 @@ def add_tw_launch_arguments(
         help="Optional. Comma-separated Nextflow config profile names to apply.")
     hidden.add_argument(
         group, "--compute-env", metavar="NAME",
-        help="Optional. Name of compute environment, Google_Batch_Compute, or UGER_Compute.  "
+        help="Optional. Full name of an existing compute environment.  "
+             "Also accepts a prefix match of Google_Batch_Compute or UGER_Compute.  "
              "Default: Determined from the workspace's primary compute environment and the output directory.")
     hidden.add_argument(
         group, "--work-dir", type=path_type, metavar="PATH",
@@ -90,14 +119,72 @@ def add_tw_launch_arguments(
         group, "--labels", metavar="LABEL[,LABEL...]",
         help="Optional. Comma-separated labels to assign to the run.")
     hidden.add_argument(
+        group, "--pull-latest", action="store_true", default=False,
+        help="Pull the latest version of the pipeline from the repository, instead of a copy Seqera already has.")
+    hidden.add_argument(
+        group, "--entry-name", metavar="NAME",
+        help="Optional. Name of the workflow entry point to run, instead of the unnamed workflow.")
+    hidden.add_argument(
+        group, "--head-job-cpus", type=int, metavar="CPUS",
+        help="Optional. Number of CPUs for the Nextflow head job.")
+    hidden.add_argument(
+        group, "--head-job-memory", type=int, metavar="MB",
+        help="Optional. Memory in megabytes for the Nextflow head job.")
+    hidden.add_argument(
+        group, "--stub-run", action="store_true", default=False,
+        help="Run the processes' stub blocks instead of their scripts, to test the workflow.")
+    hidden.add_argument(
         group, "--tw", default="tw",
         help="Path to the TW executable. Use this if (annoyingly) PyCharm uv doesn't respect PATH changes.  "
              "Default: %(default)s")
 
 
-def build_tw_launch_command(args: argparse.Namespace, workspace: str, params_file: str, run_name: str,
-                            output_dir: str) -> List[str]:
+def tw_run_name(name: str) -> str:
+    """Return name as a valid run name."""
+    name = _TW_RUN_NAME_INVALID_RE.sub("_", name)
+    name = _TW_RUN_NAME_SEPARATORS_RE.sub(r"\1", name)
+    name = name.strip("-_")
+    if not name[:1].isalpha() or name == _TW_RUN_NAME_RESERVED:
+        name = 'x' + name
+    return name[:_TW_RUN_NAME_MAX_LENGTH].rstrip("-_")
+
+
+def tw_run_name_type(value: str) -> str:
+    """A run name given by the user, which unlike a generated one is not changed, so it must already be valid."""
+    if value == _TW_RUN_NAME_RESERVED:
+        raise argparse.ArgumentTypeError(f"run name can't be '{_TW_RUN_NAME_RESERVED}'")
+    if not _TW_RUN_NAME_RE.fullmatch(value):
+        raise argparse.ArgumentTypeError(
+            f"invalid run name '{value}': use up to {_TW_RUN_NAME_MAX_LENGTH} letters, digits, - and _, "
+            f"starting with a letter, with each - or _ followed by a letter or digit")
+    return value
+
+
+def write_params_yaml(params: Dict[str, Any], prefix: str, verbose: int) -> str:
+    """Write the params to a local temp yaml file, named starting with prefix, for `tw launch --params-file`.
+    Return the file's path."""
+    (params_fd, params_yaml) = tempfile.mkstemp(suffix=".yaml", prefix=prefix + '.', text=True)
+    with os.fdopen(params_fd, "w") as f:
+        yaml.safe_dump(params, f, default_flow_style=False, sort_keys=False)
+    if verbose:
+        print("Wrote params to " + params_yaml)
+    return params_yaml
+
+
+def build_tw_launch_command(
+        args: argparse.Namespace,
+        workspace: str,
+        params_file: Optional[str],
+        run_name: Optional[str],
+        output_dir: str,
+        main_script: Optional[str] = None,
+        schema_name: Optional[str] = None,
+) -> List[str]:
     """Build the `tw launch` command line from the options added by add_tw_launch_arguments.
+
+    With no params_file the pipeline runs with its default params, and with no run_name Seqera generates one.
+    With no main_script the pipeline runs main.nf, and with no schema_name Seqera uses nextflow_schema.json, both at
+    the root of the repository.
 
     Note that --pre-run and --config are deliberately never taken from the user: they would take priority over the
     Nextflow config in the compute environment, which is where lineage, mail and retry settings are kept."""
@@ -106,17 +193,16 @@ def build_tw_launch_command(args: argparse.Namespace, workspace: str, params_fil
     # `tw launch` currently does not, but an issue has been filed here:
     # https://github.com/seqeralabs/tower-cli/issues/762
     (compute_env, config_file) = get_tw_compute(args, workspace, output_dir)
-    command = [
-        args.tw,
+    command = tw_command(args) + [
         "launch",
         "--workspace=" + workspace,
-        "--params-file=" + params_file,
-        "--name=" + run_name,
         "--compute-env=" + compute_env,
         # Seqera lists a run's outputs from the launch configuration's outputDir, not from params.outdir
         "--output-dir=" + output_dir,
     ]
     optional_flags = [
+        ("--params-file", params_file),
+        ("--name", run_name),
         ("--revision", args.revision),
         ("--commit-id", args.commit_id),
         ("--profile", args.profile),
@@ -125,10 +211,42 @@ def build_tw_launch_command(args: argparse.Namespace, workspace: str, params_fil
         ("--nextflow-version", args.nextflow_version),
         ("--syntax-parser", args.syntax_parser),
         ("--labels", args.labels),
+        ("--main-script", main_script),
+        ("--schema-name", schema_name),
+        ("--entry-name", args.entry_name),
+        ("--head-job-cpus", args.head_job_cpus),
+        ("--head-job-memory", args.head_job_memory),
         ("--config", config_file),
     ]
     command.extend(f"{flag}={value}" for flag, value in optional_flags if value)
+    switches = [
+        ("--pull-latest", args.pull_latest),
+        ("--stub-run", args.stub_run),
+    ]
+    command.extend(flag for flag, value in switches if value)
     command.append(args.pipeline)
+    return command
+
+
+def check_tower_access_token(args: argparse.Namespace) -> None:
+    """Require TOWER_ACCESS_TOKEN.  Only warn during a dry run."""
+    global _warned_missing_tower_access_token
+    if os.environ.get(TOWER_ACCESS_TOKEN_ENV):
+        return
+    if not args.dry_run:
+        raise LaunchSnRnaError(
+            f"{TOWER_ACCESS_TOKEN_ENV} is not set.")
+    if not _warned_missing_tower_access_token:
+        _warned_missing_tower_access_token = True
+        print(f"Warning: {TOWER_ACCESS_TOKEN_ENV} is not set.  `tw` will fail without it.", file=sys.stderr)
+
+
+def tw_command(args: argparse.Namespace) -> List[str]:
+    """Return the start of a `tw` command line, asking `tw` to log its HTTP requests at -vv and above."""
+    check_tower_access_token(args)
+    command = [args.tw]
+    if args.verbose >= 2:
+        command.append("--verbose")
     return command
 
 
@@ -142,7 +260,7 @@ def run_tw_launch(command: List[str], args: argparse.Namespace) -> None:
 
 def list_compute_envs(args: argparse.Namespace, workspace: str) -> List[dict[str, Any]]:
     """List the compute environments in a workspace."""
-    command = [args.tw, "--output=json", "compute-envs", "list", "--workspace=" + workspace]
+    command = tw_command(args) + ["--output=json", "compute-envs", "list", "--workspace=" + workspace]
     if args.verbose:
         print(" ".join(command))
     result = subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True)
@@ -154,7 +272,8 @@ def list_compute_envs(args: argparse.Namespace, workspace: str) -> List[dict[str
 
 def view_compute_env(args: argparse.Namespace, compute_env: str, workspace: str) -> dict[str, Any]:
     """List the compute environment information."""
-    command = [args.tw, "--output=json", "compute-envs", "view", "--name=" + compute_env, "--workspace=" + workspace]
+    command = tw_command(args) + [
+        "--output=json", "compute-envs", "view", "--name=" + compute_env, "--workspace=" + workspace]
     if args.verbose:
         print(" ".join(command))
     try:
@@ -193,7 +312,8 @@ def get_compute_env_suffix(args: argparse.Namespace, workspace: str) -> str:
             return compute_env_suffix
 
     raise ValueError(
-        f"Primary compute environment '{compute_env_primary}' does not start with a known prefix ({', '.join(COMPUTE_ENV_PREFIXES.values())})")
+        f"Primary compute environment '{compute_env_primary}' does not start with a known prefix "
+        f"({', '.join(COMPUTE_ENV_PREFIXES.values())})")
 
 
 def write_tw_config(args: argparse.Namespace, compute_env: str, workspace: str) -> Optional[str]:
@@ -218,25 +338,38 @@ def write_tw_config(args: argparse.Namespace, compute_env: str, workspace: str) 
     return config_file
 
 
+def resolve_compute_env(compute_env: Optional[str], backend: StorageBackend, output_dir: str) -> Optional[str]:
+    """Return the compute environment named by --compute-env, or None to use the output directory's prefix with the
+    workspace's suffix.
+
+    The start of a prefix in COMPUTE_ENV_PREFIXES, ignoring case, stands for that prefix, e.g. `google` or `uger`.
+    Anything else, e.g. `oogle`, is passed on as the name of a compute environment."""
+    if not compute_env:
+        return None
+    compute_env_prefix = COMPUTE_ENV_PREFIXES[backend]
+    if compute_env_prefix.lower().startswith(compute_env.lower()):
+        return None
+    other_prefixes = [
+        prefix for prefix in COMPUTE_ENV_PREFIXES.values() if prefix.lower().startswith(compute_env.lower())]
+    if other_prefixes:
+        raise LaunchSnRnaError(
+            f"--compute-env {compute_env} ({', '.join(other_prefixes)}) cannot be used with {backend.label} outputs "
+            f"('{output_dir}').  Use {compute_env_prefix} or omit --compute-env.")
+    return compute_env
+
+
 def get_tw_compute(args: argparse.Namespace, workspace: str, output_dir: str) -> Tuple[str, Optional[str]]:
     """Return the compute environment name and config file to use for `tw launch`."""
     backend = path_util.storage_backend(output_dir)
     compute_env_prefix = COMPUTE_ENV_PREFIXES[backend]
-
-    if args.compute_env in COMPUTE_ENV_PREFIXES.values() and args.compute_env != compute_env_prefix:
-        raise ValueError(
-            f"--compute-env {args.compute_env} cannot be used with {backend.label} outputs ('{output_dir}'); "
-            f"use {compute_env_prefix} or omit --compute-env")
+    compute_env = resolve_compute_env(args.compute_env, backend, output_dir)
 
     if args.dry_run:
-        compute_env = args.compute_env if args.compute_env else compute_env_prefix
-        if compute_env in COMPUTE_ENV_PREFIXES.values():
+        if not compute_env:
             compute_env = f"{compute_env_prefix}_<suffix>"
         return compute_env, f'{compute_env}.tmp.config'
 
-    if args.compute_env and args.compute_env != compute_env_prefix:
-        compute_env = args.compute_env
-    else:
+    if not compute_env:
         compute_env_suffix = get_compute_env_suffix(args, workspace)
         compute_env = f"{compute_env_prefix}_{compute_env_suffix}"
 
