@@ -64,9 +64,10 @@ class LaunchGitHub:
                  "Default: %(default)s")
         add_project_arguments(parser)
         parser.add_argument(
-            "--output-dir", type=path_type, metavar="PATH", required=True,
+            "--output-dir", type=path_type, metavar="PATH",
             help="Path under which workflow outputs will be written.  "
-                 "A gs:// path runs in Google Batch and a local path runs in UGER.")
+                 "A gs:// path runs in Google Batch and a local path runs in UGER.  "
+                 "Overrides any outdir in the params.  Default: the outdir in the params.")
         parser.add_argument(
             "--name", type=tw_run_name_type, metavar="NAME",
             help="Optional. Name of the run.  Default: from the workflow name in the URL.")
@@ -109,25 +110,28 @@ class LaunchGitHub:
             return path_util.load_json(params_path)
         return path_util.load_yaml(params_path)
 
+    @staticmethod
+    def resolve_output_dir(output_dir: Optional[str], params: Dict[str, Any]) -> str:
+        """Return --output-dir or the params outdir."""
+        if output_dir:
+            return output_dir
+        outdir = params.get('outdir')
+        if not outdir:
+            raise LaunchSnRnaError("Set the output directory with --output-dir or with outdir in --params.")
+        return path_util.absolute(outdir)
+
+    @staticmethod
     def write_params(
-            self,
-            params_path: Optional[str],
+            params: Dict[str, Any],
             email: Optional[str],
             output_dir: str,
             run_name: str,
             verbose: int,
     ) -> str:
-        """Copy the params to a local temp file and set common parameters. Return the temp file's path."""
-        params = self.load_params(params_path) if params_path else {}
+        """Write the params to a local temp file with common parameters set. Return the temp file's path."""
         if email and 'email' not in params:
             params['email'] = email
-        outdir = params.get('outdir')
-        if outdir is None:
-            params['outdir'] = output_dir
-        elif str(outdir).rstrip("/") != output_dir.rstrip("/"):
-            print(f"Warning: the params set outdir to '{outdir}', but --output-dir is '{output_dir}'.  "
-                  f"The pipeline will write to the outdir, while Seqera lists the run's outputs from --output-dir.",
-                  file=sys.stderr)
+        params['outdir'] = output_dir
         return write_params_yaml(params, run_name, verbose)
 
     def main(self, argv: Optional[List[str]] = None) -> int:
@@ -136,13 +140,15 @@ class LaunchGitHub:
         pipeline = GitHubPipeline.from_url(args.pipeline, args.verbose)
         self.apply_ref(pipeline, args)
         args.pipeline = pipeline.repo_url
+        params = self.load_params(args.params) if args.params else {}
+        args.output_dir = self.resolve_output_dir(args.output_dir, params)
         check_preexisting_directory(args.allow_overwrite, args.output_dir)
         storage_backend = path_util.storage_backend(args.output_dir)
         project_metadata = ProjectMetadata.from_yaml(args.project_metadata, storage_backend)
         tower_workspace = project_metadata.tower_workspace(args.project)
         schema_name = pipeline.find_schema_name(args.verbose)
         run_name = args.name or tw_run_name(pipeline.name)
-        params_yaml = self.write_params(args.params, args.email, args.output_dir, run_name, args.verbose)
+        params_yaml = self.write_params(params, args.email, args.output_dir, run_name, args.verbose)
         command = build_tw_launch_command(
             args, tower_workspace, params_yaml, run_name, args.output_dir, pipeline.main_script, schema_name)
         run_tw_launch(command, args)
