@@ -27,18 +27,15 @@ and donor / cell type reports and metacells.  What to aggregate comes from a YAM
 'dges' list (one entry per library) and an optional 'dgeDefaults'.
 """
 import argparse
-import os
 import sys
-import tempfile
 from typing import Any, Dict, List, Optional
 
-import yaml
-
 import util.path_util as path_util
-from util.argparse_util import HiddenArguments, LaunchSnRnaError, manifest_path_type, path_type
+from util.argparse_util import HiddenArguments, LaunchSnRnaError, file_type, path_type
 from util.path_util import StorageBackend
-from util.project_metadata_util import PROJECT_METADATA_DEFAULTS, ProjectMetadata
-from util.tw_launch_util import add_tw_launch_arguments, build_tw_launch_command, run_tw_launch
+from util.project_metadata_util import ProjectMetadata, add_project_arguments
+from util.tw_launch_util import (add_tw_launch_arguments, build_tw_launch_command, run_tw_launch, tw_run_name,
+                                 write_params_yaml)
 
 _MODULE_DOC = __doc__
 
@@ -59,7 +56,7 @@ class LaunchScrnaAggregation:
         hidden = HiddenArguments()
         hidden.add_help_full_argument(parser)
         parser.add_argument(
-            "manifest", type=manifest_path_type,
+            "manifest", type=file_type,
             help="YAML aggregation manifest, either a local file or a gs:// path.  "
                  "Copied if necessary to the output directory.")
         parser.add_argument(
@@ -92,13 +89,7 @@ class LaunchScrnaAggregation:
             help="Optional. Path to a file with one core cell type per line (no header).  Labels must belong "
                  "to the chosen MapMyCells model and level.  "
                  "Copied if necessary to the output directory.")
-        parser.add_argument(
-            "--project", required=True,
-            help="Project name, used to look up project resources in the project metadata file.")
-        parser.add_argument(
-            "--project-metadata", metavar="PATH",
-            help="Optional. Override path to a yaml file containing project resources, keyed by project name.  "
-                 + path_util.describe_backend_defaults(PROJECT_METADATA_DEFAULTS))
+        add_project_arguments(parser)
         parser.add_argument(
             "--output-dir", type=path_type, metavar="PATH",
             help="Path under which workflow outputs will be written. "
@@ -111,8 +102,6 @@ class LaunchScrnaAggregation:
             self.default_nextflow_version,
             self.default_syntax_parser,
         )
-        parser.add_argument("--verbose", "-v", action="store_true", default=False)
-        parser.add_argument("--dry-run", action="store_true", default=False, help="Don't actually run the workflow")
         return parser
 
     def parse_args(self, argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -148,7 +137,7 @@ class LaunchScrnaAggregation:
         return storage_backends[0]
 
     @staticmethod
-    def copy_to_outdir(src_path: str, outdir: str, dry_run: bool, verbose: bool,
+    def copy_to_outdir(src_path: str, outdir: str, dry_run: bool, verbose: int,
                        dest_name: Optional[str] = None) -> str:
         """Copy src_path to outdir and return the path to the copy."""
         if dest_name is None:
@@ -214,17 +203,11 @@ class LaunchScrnaAggregation:
         if qc_core_cell_types:
             params['qc_core_cell_types'] = qc_core_cell_types
 
-        params_yaml = tempfile.mkstemp(suffix=".yaml", prefix=args.analysis_id + '.', text=True)
-        with os.fdopen(params_yaml[0], "w") as f:
-            yaml.safe_dump(params, f, default_flow_style=False, sort_keys=False)
-        if args.verbose:
-            print("Wrote params to " + params_yaml[1])
+        params_yaml = write_params_yaml(params, args.analysis_id, args.verbose)
 
-        runName = args.analysis_id
-        if runName[0].isdigit():
-            runName = 'x' + runName
+        run_name = tw_run_name(args.analysis_id)
         lstCommandLine = build_tw_launch_command(
-            args, tower_workspace, params_yaml[1], runName, outdir)
+            args, tower_workspace, params_yaml, run_name, outdir)
         run_tw_launch(lstCommandLine, args)
         return 0
 
