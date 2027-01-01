@@ -114,6 +114,7 @@ def loadAllUpstreamProperties(properties_path: str) -> Dict[str, Any]:
 
 class LaunchSnRnaStage(LaunchSnRna):
     prog_description = _MODULE_DOC
+    project_default_help = "inferred from the location of the properties file."
 
     def print_manifest_keys(self, out) -> None:
         print(
@@ -129,9 +130,6 @@ class LaunchSnRnaStage(LaunchSnRna):
 
     def build_parser(self) -> argparse.ArgumentParser:
         parser = super().build_parser()
-        project_action = parser._option_string_actions["--project"]
-        project_action.required = False
-        project_action.help = f"{project_action.help or ''} Default: Inferred from the location of the properties file.".strip()
         parser.add_argument(
             "--properties", type=path_type, metavar="PATH", required=True,
             help="Path to properties.yaml that is upstream of the stage to be started.")

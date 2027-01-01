@@ -24,3 +24,4 @@ the DGEs of several libraries, as listed in a YAML aggregation manifest.
 that distribution of reads between libraries is reasonably even, and that not too many 
 sample indices are unknown.
 - makeElabMetricsTable: produce a tab-separated table of cell selection statistics for one or more libraries suitable for pasting into an eLab entry.
+- cleanWorkDirs: clean the Nextflow work directories of previous runs.

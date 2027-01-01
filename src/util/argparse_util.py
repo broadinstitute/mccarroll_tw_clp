@@ -23,6 +23,7 @@
 import argparse
 import re
 import sys
+from datetime import datetime
 from typing import List, Optional, Tuple
 
 from util import path_util
@@ -89,6 +90,15 @@ def file_type(value: str) -> str:
     if not path_util.is_file(path):
         raise argparse.ArgumentTypeError(f"file not found: '{value}'")
     return path
+
+
+def datetime_type(value: str) -> datetime:
+    """A ISO 8601 date or date and time."""
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a date or date and time in ISO 8601 format: '{value}'")
+    return parsed.astimezone()
 
 
 def add_allow_overwrite_argument(parser: argparse.ArgumentParser) -> None:

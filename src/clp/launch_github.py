@@ -28,12 +28,18 @@ import sys
 from typing import Any, Dict, List, Optional
 
 import util.path_util as path_util
-from util.argparse_util import (HiddenArguments, LaunchSnRnaError, add_allow_overwrite_argument,
-                                check_preexisting_directory, file_type, optional_email_type, path_type)
+from util import argparse_util, project_metadata_util, tw_launch_util
+from util.argparse_util import (
+    HiddenArguments,
+    LaunchSnRnaError,
+    check_preexisting_directory,
+    file_type,
+    optional_email_type,
+    path_type,
+)
 from util.github_util import GitHubPipeline, GitHubUrl, is_commit_hash
-from util.project_metadata_util import ProjectMetadata, add_project_arguments
-from util.tw_launch_util import (add_tw_launch_arguments, build_tw_launch_command, run_tw_launch, tw_run_name,
-                                 tw_run_name_type, write_params_yaml)
+from util.project_metadata_util import ProjectMetadata
+from util.tw_launch_util import build_tw_launch_command, run_tw_launch, tw_run_name, tw_run_name_type, write_params_yaml
 
 _MODULE_DOC = __doc__
 
@@ -62,7 +68,8 @@ class LaunchGitHub:
             help="Email address of the user launching this workflow, passed to the pipeline as the 'email' parameter.  "
                  "Not passed if the params already set an email, or with --email '' or --email null.  "
                  "Default: %(default)s")
-        add_project_arguments(parser)
+        project_metadata_util.add_project_argument(parser)
+        project_metadata_util.add_project_metadata_argument(parser)
         parser.add_argument(
             "--output-dir", type=path_type, metavar="PATH",
             help="Path under which workflow outputs will be written.  "
@@ -71,8 +78,8 @@ class LaunchGitHub:
         parser.add_argument(
             "--name", type=tw_run_name_type, metavar="NAME",
             help="Optional. Name of the run.  Default: from the workflow name in the URL.")
-        add_tw_launch_arguments(parser, hidden, default_pipeline=None, default_revision=None)
-        add_allow_overwrite_argument(parser)
+        tw_launch_util.add_tw_launch_arguments(parser, hidden, default_pipeline=None, default_revision=None)
+        argparse_util.add_allow_overwrite_argument(parser)
         return parser
 
     def parse_args(self, argv: Optional[List[str]] = None) -> argparse.Namespace:

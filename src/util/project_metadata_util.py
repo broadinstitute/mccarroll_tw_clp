@@ -21,7 +21,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 import argparse
-from typing import Any, Optional, Self
+from typing import Any, List, Optional, Self
 
 from util import path_util
 from util.path_util import StorageBackend
@@ -32,15 +32,23 @@ PROJECT_METADATA_DEFAULTS = {
 }
 
 
-def add_project_arguments(parser: argparse.ArgumentParser) -> None:
-    """Add --project and --project-metadata, read by ProjectMetadata.from_yaml() and the lookups on its result."""
+def add_project_argument(parser: argparse.ArgumentParser, default_help: Optional[str] = None) -> None:
+    """Add --project, the name passed to the lookups on ProjectMetadata.
+    With no default_help, --project is required."""
+    arg_help = "Project name, used to look up project resources in the project metadata file."
+    if default_help:
+        arg_help = f"Optional. {arg_help}  Default: {default_help}"
+    parser.add_argument("--project", required=not default_help, help=arg_help)
+
+
+def add_project_metadata_argument(parser: argparse.ArgumentParser, default: Optional[str] = None) -> None:
+    """Add --project-metadata, read by ProjectMetadata.from_yaml().
+    With no default, ProjectMetadata.from_yaml() chooses one for the storage backend."""
+    default_help = "Default: %(default)s" if default else path_util.describe_backend_defaults(PROJECT_METADATA_DEFAULTS)
     parser.add_argument(
-        "--project", required=True,
-        help="Project name, used to look up project resources in the project metadata file.")
-    parser.add_argument(
-        "--project-metadata", metavar="PATH",
+        "--project-metadata", metavar="PATH", default=default,
         help="Optional. Override path to a yaml file containing project resources, keyed by project name.  "
-             + path_util.describe_backend_defaults(PROJECT_METADATA_DEFAULTS))
+             + default_help)
 
 
 class ProjectMetadata:
@@ -102,6 +110,12 @@ class ProjectMetadata:
         if not tower_workspace:
             raise ValueError(f"Project '{project}' does not have a 'tower_workspace' defined in the project metadata")
         return tower_workspace
+
+    def tower_workspaces(self) -> List[str]:
+        """Return the distinct Tower workspaces of all projects, in the order first listed.
+        Projects without a 'tower_workspace' are left out."""
+        tower_workspaces = (resources.get('tower_workspace') for resources in self.projects.values())
+        return list(dict.fromkeys(tower_workspace for tower_workspace in tower_workspaces if tower_workspace))
 
     def get_resources(self, project: str) -> dict[str, Any]:
         """Return the resources for a given project, or raise if the project is not found."""
