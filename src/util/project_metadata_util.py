@@ -24,6 +24,7 @@ import argparse
 from typing import Any, List, Optional, Self
 
 from util import path_util
+from util.errors import ClpUserError
 from util.path_util import StorageBackend
 
 PROJECT_METADATA_DEFAULTS = {
@@ -92,13 +93,16 @@ class ProjectMetadata:
             case StorageBackend.LOCAL:
                 ca_path = resources.get('ca_path')
                 if not ca_path:
-                    raise ValueError(f"Project '{project}' does not have a 'ca_path' defined in the project metadata")
+                    raise ClpUserError(
+                        f"Project '{project}' does not have a 'ca_path' defined in the project metadata '{self.path}'")
                 return str(ca_path)
             case StorageBackend.GCS:
                 standard_bucket = resources.get('standard_bucket')
                 name = resources.get('name')
                 if not standard_bucket:
-                    raise ValueError(f"Project '{project}' does not have a 'standard_bucket' defined in the project metadata")
+                    raise ClpUserError(
+                        f"Project '{project}' does not have a 'standard_bucket' defined in the project metadata "
+                        f"'{self.path}'")
                 return f"gs://{standard_bucket}/{name}"
             case _:
                 raise ValueError(f"Unsupported storage backend '{storage_backend}'")
@@ -108,7 +112,8 @@ class ProjectMetadata:
         resources = self.get_resources(project)
         tower_workspace = resources.get('tower_workspace')
         if not tower_workspace:
-            raise ValueError(f"Project '{project}' does not have a 'tower_workspace' defined in the project metadata")
+            raise ClpUserError(
+                f"Project '{project}' does not have a 'tower_workspace' defined in the project metadata '{self.path}'")
         return tower_workspace
 
     def tower_workspaces(self) -> List[str]:
@@ -120,8 +125,10 @@ class ProjectMetadata:
     def get_resources(self, project: str) -> dict[str, Any]:
         """Return the resources for a given project, or raise if the project is not found."""
         if project not in self.projects:
-            raise ValueError(f"Project '{project}' not found in the project metadata")
+            raise ClpUserError(f"Project '{project}' not found in the project metadata '{self.path}'")
         resources = self.projects[project]
         if not isinstance(resources, dict):
-            raise ValueError(f"expected a yaml mapping for project '{project}', found {type(resources).__name__}")
+            raise ClpUserError(
+                f"expected a yaml mapping for project '{project}' in the project metadata '{self.path}', "
+                f"found {type(resources).__name__}")
         return resources

@@ -14,6 +14,7 @@ from typing import Dict, List, Optional, Tuple
 from xml.etree import ElementTree
 
 from util import path_util
+from util.errors import ClpError, run_main
 
 DEMULTIPLEX_STATS_FILE = "Demultiplex_Stats.csv"
 UNKNOWN_BARCODES_FILE = "Top_Unknown_Barcodes.csv"
@@ -26,9 +27,13 @@ MAX_FRAC_ALL_G = 0.15
 ALL_G_REGEX = re.compile(r"^G+$")
 
 
-class SampleIndexValidationError(Exception):
+class SampleIndexValidationError(ClpError):
     """Raised when the sample index metrics for a run exceed an acceptable threshold, or the run's
     reports can't be parsed."""
+
+    def format_message(self) -> str:
+        # The message is the sample index report itself, so it has no "Error: " prefix
+        return str(self)
 
 
 def _num_reads(row: Dict[str, str]) -> float:
@@ -274,12 +279,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
-    try:
+
+    def run() -> int:
         report_and_validate_sample_indices(args.reports_dir, args.output_dir, make_plot=args.plot)
-    except SampleIndexValidationError as e:
-        print(str(e), file=sys.stderr)
-        return 1
-    return 0
+        return 0
+
+    return run_main(run)
 
 
 if __name__ == "__main__":

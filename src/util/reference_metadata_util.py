@@ -23,6 +23,7 @@
 from typing import Dict
 
 from util import path_util
+from util.errors import ClpUserError
 from util.path_util import StorageBackend
 
 REFERENCE_PARENTS = {
@@ -65,21 +66,21 @@ def validateReference(reference: str, storage_backend: StorageBackend) -> None:
     :param reference: The reference name or path.
     :param storage_backend: The storage backend to use for resolving reference names.
     :return: The resolved path.
-    :raises ValueError: If the reference name is not recognized or the path does not exist.
+    :raises ClpUserError: If the reference name is not recognized or the path does not exist.
     """
     if '/' in reference:
         path = reference
     else:
         reference_map = _get_reference_map(storage_backend)
         if reference not in reference_map:
-            raise ValueError(f"Reference name '{reference}' not recognized.")
+            raise ClpUserError(f"Reference name '{reference}' not recognized.")
         path = reference_map[reference]
     if path_util.storage_backend(path) != storage_backend:
-        raise ValueError(
+        raise ClpUserError(
             f"Reference '{path}' is not on the same storage backend as the manifest paths ({storage_backend})"
         )
     if not path_util.is_file(path):
-        raise ValueError(
+        raise ClpUserError(
             f"Reference '{path}' does not exist as a file.")
 
 

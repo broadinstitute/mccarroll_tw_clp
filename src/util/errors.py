@@ -20,8 +20,26 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Errors shared by the launchers and the utilities they use."""
+import sys
+from typing import Callable
 
 
-class LaunchSnRnaError(Exception):
-    """A user-facing problem with the launch arguments, manifest, or metadata."""
+class ClpError(Exception):
+    """An error that run_main() reports as a message, without a traceback, and then exits with exit_code."""
+    exit_code = 1
+
+    def format_message(self) -> str:
+        return f"Error: {self}"
+
+
+class ClpUserError(ClpError):
+    """A user reparable issue.  Not for bugs, network failures or unexpected responses."""
+
+
+def run_main(main: Callable[[], int]) -> int:
+    """Run a tool's main and return its exit code, reporting a ClpError as a message rather than a traceback."""
+    try:
+        return main()
+    except ClpError as e:
+        print(e.format_message(), file=sys.stderr)
+        return e.exit_code

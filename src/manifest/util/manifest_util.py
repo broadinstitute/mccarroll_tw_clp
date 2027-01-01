@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional
 
 from manifest.util.exception import YamlException
 from util import path_util
+from util.errors import ClpUserError
 
 
 class YamlManifestUtil:
@@ -47,7 +48,9 @@ class YamlManifestUtil:
         elif isinstance(raw_targets_value, list):
             raw_targets = raw_targets_value
         else:
-            raise RuntimeError(f"Weird value for '{targets_key.name}' in manifest")
+            raise ClpUserError(
+                f"expected a list or mapping under '{targets_key.name}' in the manifest, "
+                f"found {type(raw_targets_value).__name__}")
         if defaults is None:
             return raw_targets
         return [YamlManifestUtil.project_defaults(t, defaults) for t in raw_targets]

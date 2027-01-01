@@ -25,18 +25,18 @@
 import argparse
 import getpass
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import util.path_util as path_util
 from util import argparse_util, project_metadata_util, tw_launch_util
 from util.argparse_util import (
     HiddenArguments,
-    LaunchSnRnaError,
     check_preexisting_directory,
     file_type,
     optional_email_type,
     path_type,
 )
+from util.errors import ClpUserError, run_main
 from util.github_util import GitHubPipeline, GitHubUrl, is_commit_hash
 from util.project_metadata_util import ProjectMetadata
 from util.tw_launch_util import build_tw_launch_command, run_tw_launch, tw_run_name, tw_run_name_type, write_params_yaml
@@ -66,7 +66,8 @@ class LaunchGitHub:
             "--email", type=optional_email_type, metavar="EMAIL",
             default=f"{getpass.getuser()}@broadinstitute.org",
             help="Email address of the user launching this workflow, passed to the pipeline as the 'email' parameter.  "
-                 "Not passed if the params already set an email, or with --email '' or --email null.  "
+                 "Not passed if the params already set an email, if the nextflow_schema.json doesn't list "
+                 "email, or with --email '' or --email null.  "
                  "Default: %(default)s")
         project_metadata_util.add_project_argument(parser)
         project_metadata_util.add_project_metadata_argument(parser)
@@ -74,7 +75,9 @@ class LaunchGitHub:
             "--output-dir", type=path_type, metavar="PATH",
             help="Path under which workflow outputs will be written.  "
                  "A gs:// path runs in Google Batch and a local path runs in UGER.  "
-                 "Overrides any outdir in the params.  Default: the outdir in the params.")
+                 "Overrides any outdir in the params, or else is passed as outdir if the nextflow_schema.json "
+                 "lists outdir.  "
+                 "Default: the outdir in the params.")
         parser.add_argument(
             "--name", type=tw_run_name_type, metavar="NAME",
             help="Optional. Name of the run.  Default: from the workflow name in the URL.")
@@ -91,24 +94,25 @@ class LaunchGitHub:
         Only parses the URL, so this fails before any call to GitHub."""
         url = GitHubUrl.parse(args.pipeline)
         if url.ref and (args.revision or args.commit_id):
-            raise LaunchSnRnaError(
+            raise ClpUserError(
                 f"The URL already names '{url.ref}'.  Don't also use --revision or --commit-id, "
                 f"or use the repository URL {url.repo_url} instead.")
 
     @staticmethod
-    def apply_ref(pipeline: GitHubPipeline, args: argparse.Namespace) -> None:
-        """Set --revision or --commit-id from the branch, tag or commit in the URL, if any.
-        Expands a short args.commit_id to the full commit ID if needed.
+    def resolve_ref(pipeline: GitHubPipeline, args: argparse.Namespace) -> Tuple[Optional[str], Optional[str]]:
+        """Return the revision and commit ID to launch.
+        They come from the branch, tag or commit in the URL, if any, or else from --revision and --commit-id.
+        A short --commit-id is expanded to the full commit ID.
         Call check_ref_conflict() first."""
         if pipeline.ref:
-            args.revision = pipeline.revision
-            args.commit_id = pipeline.commit_id
-        elif args.commit_id:
-            if not is_commit_hash(args.commit_id):
-                raise LaunchSnRnaError(
-                    f"--commit-id must be a commit hash of 7 to 40 hex digits, found '{args.commit_id}'.  "
-                    f"Use --revision for a branch or tag.")
-            args.commit_id = pipeline.full_commit(args.commit_id, args.verbose)
+            return pipeline.revision, pipeline.commit_id
+        if not args.commit_id:
+            return args.revision, None
+        if not is_commit_hash(args.commit_id):
+            raise ClpUserError(
+                f"--commit-id must be a commit hash of 7 to 40 hex digits, found '{args.commit_id}'.  "
+                f"Use --revision for a branch or tag.")
+        return args.revision, pipeline.full_commit(args.commit_id, args.verbose)
 
     @staticmethod
     def load_params(params_path: str) -> Dict[str, Any]:
@@ -124,50 +128,76 @@ class LaunchGitHub:
             return output_dir
         outdir = params.get('outdir')
         if not outdir:
-            raise LaunchSnRnaError("Set the output directory with --output-dir or with outdir in --params.")
+            raise ClpUserError("Set the output directory with --output-dir or with outdir in --params.")
         return path_util.absolute(outdir)
 
     @staticmethod
     def write_params(
             params: Dict[str, Any],
+            schema_params: Set[str],
             email: Optional[str],
             output_dir: str,
             run_name: str,
             verbose: int,
     ) -> str:
-        """Write the params to a local temp file with common parameters set. Return the temp file's path."""
-        if email and 'email' not in params:
+        """Write the params to a local temp file with common parameters set if appropriate.
+        Return the temp file's path.
+        The output directory still reaches Nextflow as outputDir, from `tw launch --output-dir`."""
+
+        def accepts(name: str) -> bool:
+            if name in schema_params:
+                return True
+            if verbose:
+                print(f"Not setting the undeclared '{name}' param")
+            return False
+
+        if email and 'email' not in params and accepts('email'):
             params['email'] = email
-        params['outdir'] = output_dir
+        # An outdir already in the params must be declared, or the run fails either way
+        if 'outdir' in params or accepts('outdir'):
+            params['outdir'] = output_dir
         return write_params_yaml(params, run_name, verbose)
 
     def main(self, argv: Optional[List[str]] = None) -> int:
         args = self.parse_args(argv)
         self.check_ref_conflict(args)
         pipeline = GitHubPipeline.from_url(args.pipeline, args.verbose)
-        self.apply_ref(pipeline, args)
-        args.pipeline = pipeline.repo_url
+        revision, commit_id = self.resolve_ref(pipeline, args)
         params = self.load_params(args.params) if args.params else {}
-        args.output_dir = self.resolve_output_dir(args.output_dir, params)
-        check_preexisting_directory(args.allow_overwrite, args.output_dir)
-        storage_backend = path_util.storage_backend(args.output_dir)
+        output_dir = self.resolve_output_dir(args.output_dir, params)
+        check_preexisting_directory(args.allow_overwrite, output_dir)
+        storage_backend = path_util.storage_backend(output_dir)
         project_metadata = ProjectMetadata.from_yaml(args.project_metadata, storage_backend)
         tower_workspace = project_metadata.tower_workspace(args.project)
-        schema_name = pipeline.find_schema_name(args.verbose)
         run_name = args.name or tw_run_name(pipeline.name)
-        params_yaml = self.write_params(params, args.email, args.output_dir, run_name, args.verbose)
+        schema_params = pipeline.schema_params(commit_id or revision, args.verbose)
+        schema_name = pipeline.schema_name if schema_params is not None else None
+        params_yaml = self.write_params(
+            params,
+            schema_params or set(),
+            args.email,
+            output_dir,
+            run_name,
+            args.verbose,
+        )
         command = build_tw_launch_command(
-            args, tower_workspace, params_yaml, run_name, args.output_dir, pipeline.main_script, schema_name)
+            args,
+            tower_workspace,
+            params_yaml,
+            run_name,
+            output_dir,
+            pipeline.repo_url,
+            revision,
+            commit_id,
+            pipeline.main_script,
+            schema_name,
+        )
         run_tw_launch(command, args)
         return 0
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    try:
-        return LaunchGitHub().main(argv)
-    except LaunchSnRnaError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        return 1
+    return run_main(lambda: LaunchGitHub().main(argv))
 
 
 if __name__ == "__main__":

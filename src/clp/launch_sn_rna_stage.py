@@ -36,21 +36,22 @@ from manifest.enums import Stage, enum_names
 from manifest.manifest_keys import dctStageSchemaElements, dctStartAtManifestKeys
 from manifest.util.documenter import TextYamlManifestDocumenter
 from util import path_util
-from util.argparse_util import LaunchSnRnaError, path_type
+from util.argparse_util import path_type
+from util.errors import ClpUserError, run_main
 
 _MODULE_DOC = __doc__
 
 
-def getNextStage(stage: str) -> Optional[str]:
-    """Return the next stage after the given stage, or None if there is no next stage."""
+def getNextStage(stage: str) -> str:
+    """Return the next stage after the given stage, or raise if there is no next stage."""
     stages = list(enum_names(Stage))
     try:
         index = stages.index(stage)
     except ValueError:
-        raise ValueError(f"Invalid stage: {stage}")
+        raise ClpUserError(f"Invalid stage: {stage}") from None
     if index + 1 < len(stages):
         return stages[index + 1]
-    raise LaunchSnRnaError(f"Stage has no downstream stage: {stage}")
+    raise ClpUserError(f"Stage has no downstream stage: {stage}")
 
 
 # number of directory levels to go up from the properties.yaml file to find the upstream properties.yaml file for each stage
@@ -81,7 +82,7 @@ def getUpstreamPropertiesPath(properties_path: str, levels: int) -> str:
         upstream_properties_dir = path_util.parent_dir(upstream_properties_dir)
     upstream_properties_path = path_util.join(upstream_properties_dir, "properties.yaml")
     if not path_util.exists(upstream_properties_path):
-        raise LaunchSnRnaError(f"Upstream properties file not found: {upstream_properties_path}")
+        raise ClpUserError(f"Upstream properties file not found: {upstream_properties_path}")
     return upstream_properties_path
 
 
@@ -89,7 +90,7 @@ def getLibraryDirectoryFromPropertiesPath(properties_path: str, stage: str) -> s
     """Return the library directory for the given properties.yaml file and upstream stage."""
     levels_to_root = dctLevelsToRoot.get(stage)
     if levels_to_root is None:
-        raise LaunchSnRnaError(f"Upstream stage '{stage}' is not recognized.")
+        raise ClpUserError(f"Upstream stage '{stage}' is not recognized.")
     library_dir = path_util.parent_dir(properties_path)
     for _ in range(levels_to_root):
         library_dir = path_util.parent_dir(library_dir)
@@ -101,7 +102,7 @@ def loadAllUpstreamProperties(properties_path: str) -> Dict[str, Any]:
     dctProperties = path_util.load_yaml(properties_path)
     upstream_stage = dctProperties.get('stage')
     if upstream_stage is None:
-        raise LaunchSnRnaError(f"Properties file '{properties_path}' does not contain a 'stage' key.")
+        raise ClpUserError(f"Properties file '{properties_path}' does not contain a 'stage' key.")
     while upstream_stage in dctUpstreamStageLevels.keys():
         properties_path = getUpstreamPropertiesPath(properties_path, dctUpstreamStageLevels[upstream_stage])
         upstream_properties = path_util.load_yaml(properties_path)
@@ -142,7 +143,7 @@ class LaunchSnRnaStage(LaunchSnRna):
                 raise RuntimeError("Project metadata was not loaded.")
             args.project = self.project_metadata.get_project(args.properties)
             if args.project is None:
-                raise LaunchSnRnaError(
+                raise ClpUserError(
                     f"Could not infer project name from properties file '{args.properties}'.  "
                     f"use --project to specify the project name explicitly.")
         return args.project
@@ -150,13 +151,15 @@ class LaunchSnRnaStage(LaunchSnRna):
     def load_launch_state(self, args: argparse.Namespace) -> None:
         super().load_launch_state(args)
         dctProperties = path_util.load_yaml(args.properties)
-        upstreamStage = dctProperties['stage']
+        upstreamStage = dctProperties.get('stage')
+        if upstreamStage is None:
+            raise ClpUserError(f"Properties file '{args.properties}' does not contain a 'stage' key.")
         if args.output_dir is None:
             args.output_dir = getLibraryDirectoryFromPropertiesPath(args.properties, upstreamStage)
         self.start_stage = getNextStage(upstreamStage)
         errors = dctStartAtManifestKeys[self.start_stage].validate_manifest(self.manifest)
         if errors:
-            raise LaunchSnRnaError("Errors parsing manifest:\n" + "\n".join(errors))
+            raise ClpUserError("Errors parsing manifest:\n" + "\n".join(errors))
         manifest = loadAllUpstreamProperties(args.properties)
         # Output directory labels are recomputed in launch_manifest(), so don't need to be removed here.
         # mmcModel is the old name for mmc_label, which may appear in older properties files.
@@ -188,11 +191,7 @@ class LaunchSnRnaStage(LaunchSnRna):
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    try:
-        return LaunchSnRnaStage().main(argv)
-    except LaunchSnRnaError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        return 1
+    return run_main(lambda: LaunchSnRnaStage().main(argv))
 
 
 if __name__ == "__main__":

@@ -23,17 +23,18 @@
 """Parsing GitHub URLs of Nextflow pipelines, and looking up what `tw launch` needs from GitHub.
 
 GitHubUrl.parse() only reads the URL.  GitHubPipeline.from_url() also calls the GitHub API, authenticated with
-GITHUB_TOKEN when it's set."""
-import os
+GITHUB_TOKEN when it's set or in the Nextflow secrets store."""
+import json
 import posixpath
 import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Dict, NamedTuple, Optional, Self
+from typing import NamedTuple, Optional, Self, Set
 from urllib.parse import quote, urlparse
 
-from util.errors import LaunchSnRnaError
+from util import secrets_util
+from util.errors import ClpUserError
 
 # A full or abbreviated git commit hash
 _COMMIT_RE = re.compile(r"[0-9a-f]{7,40}", re.IGNORECASE)
@@ -44,27 +45,49 @@ _FULL_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 _SCHEMA_FILE = "nextflow_schema.json"
 
 
-def _github_request(
+def _github_fetch(
         url: str,
+        what: str,
         method: Optional[str] = None,
-        headers: Optional[Dict[str, str]] = None,
-) -> urllib.request.Request:
-    """A request to GitHub, authenticated with GITHUB_TOKEN when it's set, so private repositories can be read and
-    the API allows more than 60 requests an hour."""
-    headers = dict(headers or {})
-    token = os.environ.get("GITHUB_TOKEN")
+        accept: Optional[str] = None,
+) -> Optional[str]:
+    """Send a request to GitHub and return the response as text, or None if GitHub answers 404.
+
+    GitHub answers 404 for a missing file, ref or repository, and also for a private repository without a
+    GITHUB_TOKEN that can read it.  The request is authenticated with GITHUB_TOKEN when it's set or in the Nextflow
+    secrets store, so private repositories can be read and the API allows more than 60 requests an hour.
+
+    Any other HTTPError, and any URLError such as a timeout, is raised with a note of what the request was doing.
+    The caller decides whether a status is the user's mistake, e.g. 422 for a commit that doesn't exist.
+
+    :param url: the GitHub API URL, e.g. https://api.github.com/repos/org/repo/contents/main.nf?ref=dev
+    :param what: what the request does, for the note on an error, e.g. "read main.nf" gives
+        "While trying to read main.nf at https://api.github.com/...".
+    :param method: the HTTP method, e.g. "HEAD" to check that something exists without downloading it.
+        Default: GET.
+    :param accept: the media type to ask for, e.g. "application/vnd.github.raw+json" for a file's contents rather
+        than JSON with the contents in base64."""
+    headers = {"Accept": accept} if accept else {}
+    token = secrets_util.get_secret("GITHUB_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    return urllib.request.Request(url, headers=headers, method=method)
-
-
-def _github_http_error(e: urllib.error.HTTPError, what: str) -> LaunchSnRnaError:
-    """A user-facing error for a GitHub response other than the ones the caller expects."""
-    if e.code == 401:
-        return LaunchSnRnaError(f"GitHub rejected GITHUB_TOKEN while trying to {what}: {e}")
-    if e.code in (403, 429) and not os.environ.get("GITHUB_TOKEN"):
-        return LaunchSnRnaError(f"could not {what}: {e}.  If this is GitHub's rate limit, set GITHUB_TOKEN.")
-    return LaunchSnRnaError(f"could not {what}: {e}")
+    request = urllib.request.Request(url, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.read().decode()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        if e.code == 401:
+            e.add_note("GitHub rejected GITHUB_TOKEN.")
+        elif e.code in (403, 429) and not token:
+            e.add_note("If this is GitHub's rate limit, set GITHUB_TOKEN, or run: "
+                       "nextflow secrets set GITHUB_TOKEN <token>")
+        e.add_note(f"While trying to {what} at {url}")
+        raise
+    except urllib.error.URLError as e:
+        e.add_note(f"While trying to {what} at {url}")
+        raise
 
 
 def is_commit_hash(value: str) -> bool:
@@ -109,13 +132,13 @@ class GitHubUrl(NamedTuple):
         netloc = parsed.netloc.lower().removeprefix("www.")
         if netloc == "raw.githubusercontent.com":
             if len(segments) < 4:
-                raise LaunchSnRnaError(
+                raise ClpUserError(
                     f"expected a raw GitHub URL such as "
                     f"https://raw.githubusercontent.com/<owner>/<repo>/<ref>/main.nf, found '{url}'")
             # Same parts as a github.com blob/ URL, without the blob/
             segments = segments[:2] + ["blob"] + segments[2:]
         elif netloc != "github.com" or len(segments) < 2:
-            raise LaunchSnRnaError(f"expected a GitHub URL such as https://github.com/<owner>/<repo>, found '{url}'")
+            raise ClpUserError(f"expected a GitHub URL such as https://github.com/<owner>/<repo>, found '{url}'")
         owner, repo = segments[0], segments[1].removesuffix(".git")
         if len(segments) == 2:
             return cls(owner, repo, None, None)
@@ -125,14 +148,14 @@ class GitHubUrl(NamedTuple):
             ref_kind = rest[1]
             rest = rest[2:]
         if kind not in ("blob", "raw", "tree") or not rest:
-            raise LaunchSnRnaError(
+            raise ClpUserError(
                 f"expected a GitHub URL of a repository, or of a .nf file (blob/ or raw/) or directory (tree/) in it, "
                 f"found '{url}'")
         ref, path = rest[0], rest[1:]
         if kind == "tree":
             path = path + ["main.nf"]
         elif not path or not path[-1].endswith(".nf"):
-            raise LaunchSnRnaError(f"expected the GitHub URL to end in a .nf file, found '{url}'")
+            raise ClpUserError(f"expected the GitHub URL to end in a .nf file, found '{url}'")
         main_script = "/".join(path)
         return cls(owner, repo, ref, None if main_script == "main.nf" else main_script, ref_kind)
 
@@ -141,17 +164,8 @@ def _branch_or_tag_exists(owner: str, repo: str, ref: str, verbose: int) -> bool
     """Return True if the repository has a branch or tag named ref."""
     for ref_kind, description in (("heads", "branch"), ("tags", "tag")):
         ref_url = f"https://api.github.com/repos/{owner}/{repo}/git/ref/{ref_kind}/{quote(ref, safe='')}"
-        request = _github_request(ref_url, method="HEAD")
-        try:
-            with urllib.request.urlopen(request, timeout=30):
-                pass
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                # Also what a private repository returns without a GITHUB_TOKEN that can read it
-                continue
-            raise _github_http_error(e, f"check for {description} '{ref}' at {ref_url}") from e
-        except urllib.error.URLError as e:
-            raise LaunchSnRnaError(f"could not check for {description} '{ref}' at {ref_url}: {e.reason}") from e
+        if _github_fetch(ref_url, f"check for {description} '{ref}'", method="HEAD") is None:
+            continue
         if verbose:
             print(f"Found {description} '{ref}' at {ref_url}")
         return True
@@ -185,23 +199,23 @@ def _full_commit(owner: str, repo: str, ref: str, verbose: int) -> str:
         return ref.lower()
     repo_url = _repo_url(owner, repo)
     commit_url = f"https://api.github.com/repos/{owner}/{repo}/commits/{ref}"
-    # This media type returns just the hash, as text
-    request = _github_request(commit_url, headers={"Accept": "application/vnd.github.sha"})
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            full_commit = response.read().decode().strip()
+        full_commit = _github_fetch(
+            commit_url,
+            f"look up commit '{ref}'",
+            # This media type returns just the hash, as text
+            accept="application/vnd.github.sha",
+        )
     except urllib.error.HTTPError as e:
         if e.code == 422:
-            raise LaunchSnRnaError(f"no commit '{ref}' found in {repo_url}") from e
-        if e.code == 404:
-            raise LaunchSnRnaError(
-                f"repository {repo_url} not found: it must exist, and be public unless GITHUB_TOKEN "
-                f"can read it") from e
-        raise _github_http_error(e, f"look up commit '{ref}' at {commit_url}") from e
-    except urllib.error.URLError as e:
-        raise LaunchSnRnaError(f"could not look up commit '{ref}' at {commit_url}: {e.reason}") from e
+            raise ClpUserError(f"no commit '{ref}' found in {repo_url}") from e
+        raise
+    if full_commit is None:
+        raise ClpUserError(
+            f"repository {repo_url} not found: it must exist, and be public unless GITHUB_TOKEN can read it")
+    full_commit = full_commit.strip()
     if not _FULL_COMMIT_RE.fullmatch(full_commit):
-        raise LaunchSnRnaError(
+        raise ValueError(
             f"expected a commit hash for '{ref}' from {commit_url}, found '{full_commit[:100]}'")
     if verbose:
         print(f"Resolved commit {ref} to {full_commit}")
@@ -270,36 +284,52 @@ class GitHubPipeline:
         return name or self.repo
 
     @property
-    def schema_path(self) -> Optional[str]:
-        """Path in the repository of the nextflow_schema.json next to a custom main script, if any."""
-        if not self.main_script:
-            return None
-        return posixpath.join(posixpath.dirname(self.main_script), _SCHEMA_FILE)
+    def schema_path(self) -> str:
+        """Path in the repository of the nextflow_schema.json."""
+        return posixpath.join(posixpath.dirname(self.main_script or ""), _SCHEMA_FILE)
 
-    def find_schema_name(self, verbose: int) -> Optional[str]:
-        """Return the path of the nextflow_schema.json next to a custom main script, if it exists on GitHub.
+    @property
+    def schema_name(self) -> Optional[str]:
+        """The `tw launch --schema-name` of the nextflow_schema.json next to a custom main script, or None for main.nf
+        at the root of the repository, because Seqera defaults to the nextflow_schema.json at the root."""
+        return self.schema_path if self.main_script else None
 
-        Checked with the GitHub API rather than raw.githubusercontent.com, which answers a rejected GITHUB_TOKEN with
+    def _contents_url(self, path: str, ref: Optional[str]) -> str:
+        """GitHub API URL of a file in the repository, at the ref or else the default branch.
+
+        Read with the GitHub API rather than raw.githubusercontent.com, which answers a rejected GITHUB_TOKEN with
         404, the same as a missing file."""
-        schema_path = self.schema_path
-        ref = self.ref
-        if not schema_path or not ref:
-            return None
-        schema_url = (f"https://api.github.com/repos/{self.owner}/{self.repo}/contents/"
-                      f"{quote(schema_path)}?ref={quote(ref, safe='')}")
-        request = _github_request(schema_url, method="HEAD")
-        try:
-            with urllib.request.urlopen(request, timeout=30):
-                pass
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                # Also what a private repository returns without a GITHUB_TOKEN that can read it
-                if verbose:
-                    print(f"No {_SCHEMA_FILE} at {schema_url}")
-                return None
-            raise _github_http_error(e, f"check for {schema_url}") from e
-        except urllib.error.URLError as e:
-            raise LaunchSnRnaError(f"could not check for {schema_url}: {e.reason}") from e
+        url = f"https://api.github.com/repos/{self.owner}/{self.repo}/contents/{quote(path)}"
+        return f"{url}?ref={quote(ref, safe='')}" if ref else url
+
+    def read_file(self, path: str, ref: Optional[str], verbose: int) -> Optional[str]:
+        """Return the text of a file in the repository at the ref or else the default branch, or None if GitHub has
+        no such file."""
+        url = self._contents_url(path, ref)
+        # This media type returns the file itself, rather than JSON with the file in base64
+        text = _github_fetch(url, f"read {path}", accept="application/vnd.github.raw+json")
         if verbose:
-            print(f"Found {schema_url}")
-        return schema_path
+            print(f"No {path} at {url}" if text is None else f"Read {url}")
+        return text
+
+    def schema_params(self, ref: Optional[str], verbose: int) -> Optional[Set[str]]:
+        """Return the names of the params in the pipeline's nextflow_schema.json at the ref or else the default branch,
+        or None if there is no nextflow_schema.json.
+
+        :param ref: the branch, tag or commit that will be launched, which may be from --revision or --commit-id
+            rather than from the URL."""
+        schema_path = self.schema_path
+        text = self.read_file(schema_path, ref, verbose)
+        if text is None:
+            return None
+        schema = json.loads(text)
+        # nf-schema 2 groups params under $defs, and nf-core's older draft-07 schemas under definitions.
+        # Either may also list some at the top level.
+        groups = [schema] + list(schema.get("$defs", schema.get("definitions", {})).values())
+        names = {name for group in groups for name in group.get("properties", {})}
+        if verbose:
+            if not names:
+                print(f"No params in {schema_path}")
+            else:
+                print(f"Params in {schema_path}:\n  - {'\n  - '.join(sorted(names))}")
+        return names
