@@ -22,20 +22,17 @@
 # SOFTWARE.
 """Shared command-line options and command construction for `tw launch`."""
 import argparse
-import json
-import os
 import re
 import subprocess
-import sys
-import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 
-from util import path_util
+from util import path_util, tw_util
 from util.argparse_util import HiddenArguments, path_type
 from util.errors import LaunchSnRnaError
 from util.path_util import StorageBackend
+from util.tw_util import run_tw_json, tw_command
 
 # Seqera run name validation.
 # Based on:
@@ -52,9 +49,6 @@ COMPUTE_ENV_PREFIXES = {
     StorageBackend.GCS: "Google_Batch_Compute",
     StorageBackend.LOCAL: "UGER_Compute",
 }
-
-TOWER_ACCESS_TOKEN_ENV = "TOWER_ACCESS_TOKEN"
-_warned_missing_tower_access_token = False
 
 _compute_env_suffixes_by_workspace: dict[str, str] = {}
 _nextflow_config_files_by_workspace_and_compute_env: dict[Tuple[str, str], Optional[str]] = {}
@@ -76,9 +70,8 @@ def add_tw_launch_arguments(
 
     With no default_pipeline, --pipeline is not added, and the caller must add an argument with dest "pipeline".
     With no default_revision, `tw` runs the pipeline's default branch."""
-    parser.add_argument("--verbose", "-v", action="count", default=0,
-                        help="Print more details.  Repeat for even more, e.g. -vv.")
-    parser.add_argument("--dry-run", action="store_true", default=False, help="Don't actually run the workflow")
+    tw_util.add_verbose_argument(parser)
+    tw_util.add_dry_run_argument(parser, help="Don't actually run the workflow")
     group = parser.add_argument_group("tw launch options")
     if default_pipeline:
         hidden.add_argument(
@@ -133,10 +126,7 @@ def add_tw_launch_arguments(
     hidden.add_argument(
         group, "--stub-run", action="store_true", default=False,
         help="Run the processes' stub blocks instead of their scripts, to test the workflow.")
-    hidden.add_argument(
-        group, "--tw", default="tw",
-        help="Path to the TW executable. Use this if (annoyingly) PyCharm uv doesn't respect PATH changes.  "
-             "Default: %(default)s")
+    tw_util.add_tw_executable_argument(hidden, group)
 
 
 def tw_run_name(name: str) -> str:
@@ -163,9 +153,11 @@ def tw_run_name_type(value: str) -> str:
 def write_params_yaml(params: Dict[str, Any], prefix: str, verbose: int) -> str:
     """Write the params to a local temp yaml file, named starting with prefix, for `tw launch --params-file`.
     Return the file's path."""
-    (params_fd, params_yaml) = tempfile.mkstemp(suffix=".yaml", prefix=prefix + '.', text=True)
-    with os.fdopen(params_fd, "w") as f:
-        yaml.safe_dump(params, f, default_flow_style=False, sort_keys=False)
+    params_yaml = path_util.write_temp_file(
+        yaml.safe_dump(params, default_flow_style=False, sort_keys=False),
+        prefix=prefix + '.',
+        suffix=".yaml",
+    )
     if verbose:
         print("Wrote params to " + params_yaml)
     return params_yaml
@@ -193,7 +185,7 @@ def build_tw_launch_command(
     # `tw launch` currently does not, but an issue has been filed here:
     # https://github.com/seqeralabs/tower-cli/issues/762
     (compute_env, config_file) = get_tw_compute(args, workspace, output_dir)
-    command = tw_command(args) + [
+    command = tw_command(args, args.dry_run) + [
         "launch",
         "--workspace=" + workspace,
         "--compute-env=" + compute_env,
@@ -228,28 +220,6 @@ def build_tw_launch_command(
     return command
 
 
-def check_tower_access_token(args: argparse.Namespace) -> None:
-    """Require TOWER_ACCESS_TOKEN.  Only warn during a dry run."""
-    global _warned_missing_tower_access_token
-    if os.environ.get(TOWER_ACCESS_TOKEN_ENV):
-        return
-    if not args.dry_run:
-        raise LaunchSnRnaError(
-            f"{TOWER_ACCESS_TOKEN_ENV} is not set.")
-    if not _warned_missing_tower_access_token:
-        _warned_missing_tower_access_token = True
-        print(f"Warning: {TOWER_ACCESS_TOKEN_ENV} is not set.  `tw` will fail without it.", file=sys.stderr)
-
-
-def tw_command(args: argparse.Namespace) -> List[str]:
-    """Return the start of a `tw` command line, asking `tw` to log its HTTP requests at -vv and above."""
-    check_tower_access_token(args)
-    command = [args.tw]
-    if args.verbose >= 2:
-        command.append("--verbose")
-    return command
-
-
 def run_tw_launch(command: List[str], args: argparse.Namespace) -> None:
     """Print the command if requested, and run it unless this is a dry run."""
     if args.verbose or args.dry_run:
@@ -260,11 +230,7 @@ def run_tw_launch(command: List[str], args: argparse.Namespace) -> None:
 
 def list_compute_envs(args: argparse.Namespace, workspace: str) -> List[dict[str, Any]]:
     """List the compute environments in a workspace."""
-    command = tw_command(args) + ["--output=json", "compute-envs", "list", "--workspace=" + workspace]
-    if args.verbose:
-        print(" ".join(command))
-    result = subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True)
-    compute_envs = json.loads(result.stdout).get("computeEnvs", [])
+    compute_envs = run_tw_json(args, ["compute-envs", "list", "--workspace=" + workspace]).get("computeEnvs", [])
     if not compute_envs:
         raise ValueError(f"No compute environments found in workspace '{workspace}'")
     return compute_envs
@@ -272,17 +238,15 @@ def list_compute_envs(args: argparse.Namespace, workspace: str) -> List[dict[str
 
 def view_compute_env(args: argparse.Namespace, compute_env: str, workspace: str) -> dict[str, Any]:
     """List the compute environment information."""
-    command = tw_command(args) + [
-        "--output=json", "compute-envs", "view", "--name=" + compute_env, "--workspace=" + workspace]
-    if args.verbose:
-        print(" ".join(command))
     try:
-        result = subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True)
+        compute_env_info = run_tw_json(
+            args,
+            ["compute-envs", "view", "--name=" + compute_env, "--workspace=" + workspace],
+        )
     except subprocess.CalledProcessError as e:
         raise ValueError(
             f"Could not view compute environment '{compute_env}' in workspace '{workspace}'.  "
             f"Check that it exists, or use --compute-env to choose another.") from e
-    compute_env_info = json.loads(result.stdout)
     if not isinstance(compute_env_info, dict):
         raise ValueError(
             f"expected a JSON object for compute environment '{compute_env}', found {type(compute_env_info).__name__}")
@@ -328,9 +292,11 @@ def write_tw_config(args: argparse.Namespace, compute_env: str, workspace: str) 
     if nextflow_config is None:
         config_file = None
     else:
-        (config_fd, config_file) = tempfile.mkstemp(suffix=".config", prefix=compute_env_info["name"] + '.', text=True)
-        with os.fdopen(config_fd, "w") as f:
-            f.write(nextflow_config)
+        config_file = path_util.write_temp_file(
+            nextflow_config,
+            prefix=compute_env_info["name"] + '.',
+            suffix=".config",
+        )
         if args.verbose:
             print("Wrote compute environment config to " + config_file)
 

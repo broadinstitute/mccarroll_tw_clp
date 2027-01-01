@@ -36,15 +36,20 @@ from manifest.manifest_keys import SnRnaManifestKey
 from manifest.util.documenter import TextYamlManifestDocumenter
 from manifest.util.manifest_util import YamlManifestUtil
 from manifest.util.path_collector import collect_paths
-from util import misc_util, output_label_util
-from util.argparse_util import (HiddenArguments, LaunchSnRnaError, add_allow_overwrite_argument,
-                                check_preexisting_directory, email_type, file_type, path_type)
+from util import argparse_util, misc_util, output_label_util, project_metadata_util, tw_launch_util
+from util.argparse_util import (
+    HiddenArguments,
+    LaunchSnRnaError,
+    check_preexisting_directory,
+    email_type,
+    file_type,
+    path_type,
+)
 from util.path_util import StorageBackend
-from util.project_metadata_util import ProjectMetadata, add_project_arguments
+from util.project_metadata_util import ProjectMetadata
 from util.reference_metadata_util import validateReference, getReferenceName, get_reference_parents
 from util.tenx_metadata_util import TENX_METADATA_DEFAULTS, TenxMetadata
-from util.tw_launch_util import (add_tw_launch_arguments, build_tw_launch_command, run_tw_launch, tw_run_name,
-                                 write_params_yaml)
+from util.tw_launch_util import build_tw_launch_command, run_tw_launch, tw_run_name, write_params_yaml
 
 _MODULE_DOC = __doc__
 
@@ -54,13 +59,15 @@ class LaunchSnRna:
 
     Base class holding all the shared launch logic. Subclasses customize behavior by overriding
     `manifest_key_class` (used to validate the manifest and document its keys) and, if needed,
-    `default_pipeline`, `default_revision` or `prog_description`.
+    `default_pipeline`, `default_revision`, `prog_description` or `project_default_help`.
     """
 
     manifest_key_class = SnRnaManifestKey
     default_pipeline = "https://github.com/broadinstitute/mccarroll_nextflow"
     default_revision = "prod"
     prog_description = _MODULE_DOC
+    # With None, --project is required.  Otherwise, describes what happens without it.
+    project_default_help: Optional[str] = None
 
     def __init__(self) -> None:
         self.manifest: Dict[str, Any] = {}
@@ -108,7 +115,8 @@ class LaunchSnRna:
             help="Yaml string (e.g. --yaml 'cbrbArgs: foo') applied on top of the manifest(s).  May be specified "
                  "more than once.  Yaml strings take precedence over the manifest(s), and later --yaml strings "
                  "take precedence over earlier ones.")
-        add_project_arguments(parser)
+        project_metadata_util.add_project_argument(parser, default_help=self.project_default_help)
+        project_metadata_util.add_project_metadata_argument(parser)
         parser.add_argument(
             "--tenx-metadata", metavar="PATH",
             help="Optional. Override path to a yaml file containing 10X chemistry version metadata.  "
@@ -123,8 +131,8 @@ class LaunchSnRna:
         parser.add_argument(
             "--stop-at", choices=enum_names(Stage), metavar="STAGE",
             help="Optional. Stop the pipeline(s) after this stage. Must be one of: %(choices)s.")
-        add_tw_launch_arguments(parser, hidden, self.default_pipeline, self.default_revision)
-        add_allow_overwrite_argument(parser)
+        tw_launch_util.add_tw_launch_arguments(parser, hidden, self.default_pipeline, self.default_revision)
+        argparse_util.add_allow_overwrite_argument(parser)
         return parser
 
     def parse_args(self, argv: Optional[List[str]] = None) -> argparse.Namespace:

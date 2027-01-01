@@ -31,11 +31,11 @@ import sys
 from typing import Any, Dict, List, Optional
 
 import util.path_util as path_util
+from util import project_metadata_util, tw_launch_util
 from util.argparse_util import HiddenArguments, LaunchSnRnaError, file_type, path_type
 from util.path_util import StorageBackend
-from util.project_metadata_util import ProjectMetadata, add_project_arguments
-from util.tw_launch_util import (add_tw_launch_arguments, build_tw_launch_command, run_tw_launch, tw_run_name,
-                                 write_params_yaml)
+from util.project_metadata_util import ProjectMetadata
+from util.tw_launch_util import build_tw_launch_command, run_tw_launch, tw_run_name, write_params_yaml
 
 _MODULE_DOC = __doc__
 
@@ -89,12 +89,13 @@ class LaunchScrnaAggregation:
             help="Optional. Path to a file with one core cell type per line (no header).  Labels must belong "
                  "to the chosen MapMyCells model and level.  "
                  "Copied if necessary to the output directory.")
-        add_project_arguments(parser)
+        project_metadata_util.add_project_argument(parser)
+        project_metadata_util.add_project_metadata_argument(parser)
         parser.add_argument(
             "--output-dir", type=path_type, metavar="PATH",
             help="Path under which workflow outputs will be written. "
                  "Default: <project analysis dir>/aggregation/<analysis-id>")
-        add_tw_launch_arguments(
+        tw_launch_util.add_tw_launch_arguments(
             parser,
             hidden,
             self.default_pipeline,

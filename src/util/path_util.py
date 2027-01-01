@@ -29,8 +29,10 @@ import csv
 import io
 import json
 import os
+import tempfile
+from contextlib import contextmanager
 from enum import StrEnum
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional
 
 # Quiet gRPC fork() messages:
 # - https://github.com/grpc/grpc/issues/37642#issuecomment-2401167865
@@ -101,13 +103,13 @@ def exists(path: str) -> bool:
 def require_file(path: str) -> None:
     """Raise an exception if path does not exist as a file."""
     if not is_file(path):
-        raise Exception(f"file not found: '{path}'")
+        raise FileNotFoundError(f"file not found: '{path}'")
 
 
 def require_dir(path: str) -> None:
     """Raise an exception if path does not exist as a directory."""
     if not is_dir(path):
-        raise Exception(f"directory not found: '{path}'")
+        raise FileNotFoundError(f"directory not found: '{path}'")
 
 
 def read_text(path: str) -> str:
@@ -116,7 +118,7 @@ def read_text(path: str) -> str:
         return UPath(path).read_text()
     except FileNotFoundError:
         # The underlying exception's message omits the gs:// prefix, so report the caller's path instead.
-        raise Exception(f"file not found: '{path}'") from None
+        raise FileNotFoundError(f"file not found: '{path}'") from None
 
 
 def load_yaml(path: str) -> Dict[str, Any]:
@@ -155,7 +157,7 @@ def load_csv_rows(path: str, required_columns: Optional[Iterable[str]] = None) -
     if required_columns is not None:
         missing = [column for column in required_columns if column not in (reader.fieldnames or [])]
         if missing:
-            raise Exception(f"csv file '{path}' is missing required column(s): {', '.join(missing)}")
+            raise ValueError(f"csv file '{path}' is missing required column(s): {', '.join(missing)}")
     return list(reader)
 
 
@@ -178,14 +180,117 @@ def join(base_path: str, *parts: str) -> str:
     return str(UPath(base_path).joinpath(*(part.lstrip("/") for part in parts)))
 
 
-def copy_file(src_path: str, dest_path: str) -> None:
+def copy_file(src_path: str, dest_path: str, dirs_mode: int=0o770, file_mode: int=0o660) -> None:
     """Copy a src_path to dest_path, which may be local or gs://."""
     src = UPath(src_path)
     dest = UPath(dest_path)
     # mkdir(parents=True) on non-local paths might try to create a missing bucket.
     if storage_backend(dest_path) == StorageBackend.LOCAL:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(src.read_bytes())
+        dest.parent.mkdir(mode=dirs_mode, parents=True, exist_ok=True)
+    try:
+        src_bytes = src.read_bytes()
+    except FileNotFoundError:
+        # The underlying exception's message omits the gs:// prefix, so report the caller's path instead.
+        raise FileNotFoundError(f"file not found: '{src_path}'") from None
+    try:
+        if storage_backend(dest_path) == StorageBackend.LOCAL:
+            dest.touch(mode=file_mode, exist_ok=True)
+        dest.write_bytes(src_bytes)
+    except FileNotFoundError:
+        # The underlying exception's message omits the gs:// prefix, so report the caller's path instead.
+        raise FileNotFoundError(f"file not found: '{dest_path}'") from None
+
+
+def write_text(path: str, text: str, file_mode: int = 0o660) -> None:
+    """Write text to a file, which may be local or gs://, replacing any existing contents."""
+    if storage_backend(path) == StorageBackend.LOCAL:
+        with tempfile.NamedTemporaryFile(
+                dir=parent_dir(path),
+                prefix=basename(path) + ".",
+                suffix=".tmp",
+                delete=False,
+        ) as tmp_file:
+            tmp_path = tmp_file.name
+        os.chmod(tmp_path, file_mode)
+        UPath(tmp_path).write_text(text)
+        rename_file(tmp_path, path)
+    else:
+        try:
+            UPath(path).write_text(text)
+        except FileNotFoundError:
+            # The underlying exception's message omits the gs:// prefix, so report the caller's path instead.
+            raise FileNotFoundError(f"file not found: '{path}'") from None
+
+
+def write_temp_file(text: str, prefix: str, suffix: str) -> str:
+    """Write text to a new local temporary file, named starting with prefix and ending with suffix, and return its
+    path.  The file is not deleted automatically."""
+    (fd, path) = tempfile.mkstemp(prefix=prefix, suffix=suffix, text=True)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    return path
+
+
+@contextmanager
+def temp_dir(prefix: str) -> Iterator[str]:
+    """Create a local temporary directory for a `with` block, named starting with prefix, and give its path.
+    The directory and everything in it are deleted at the end of the block."""
+    with tempfile.TemporaryDirectory(prefix=prefix) as path:
+        yield path
+
+
+def _raise_error(error: Exception) -> None:
+    raise error
+
+
+def list_files_recursive(dir_path: str, follow_symlinks: bool = False) -> List[str]:
+    """List the paths of all files under a directory, at any depth, sorted.  Directories themselves are not listed.
+    A link to a directory is not listed into unless follow_symlinks is set to True.
+    Raises an exception if the directory or a subdirectory cannot be read."""
+    walk = UPath(dir_path).walk(on_error=_raise_error, follow_symlinks=follow_symlinks)
+    return sorted(str(parent.joinpath(name)) for parent, _, file_names in walk for name in file_names)
+
+
+def rename_file(src_path: str, dest_path: str) -> None:
+    """Rename a file, which may be local or gs://, replacing dest_path if it exists."""
+    # UPath.rename() renames a local file, and uses the filesystem's move for gs://, which copies, then deletes.
+    # UPath.move() always copies, then deletes, and UPath.replace() is not implemented for gs://.
+    UPath(src_path).rename(dest_path)
+
+
+def has_symlink_between(ancestor: str, path: str) -> bool:
+    """Return True if path, or any directory between ancestor and path, is a symbolic link, e.g. /a/link/b under /a
+    when /a/link is a link."""
+    if storage_backend(path) != StorageBackend.LOCAL or storage_backend(ancestor) != StorageBackend.LOCAL:
+        return False
+    ancestor = os.path.normpath(ancestor)
+    path = os.path.normpath(path)
+    while path != ancestor and is_parent_child(ancestor, path):
+        if os.path.islink(path):
+            return True
+        path = os.path.dirname(path)
+    return False
+
+
+def delete_file(path: str, missing_ok: bool = False) -> None:
+    """Delete a file, which may be local or gs://.  A symbolic link is deleted itself, never what it points to.
+    Raises FileNotFoundError if the file does not exist, unless missing_ok."""
+    UPath(path).unlink(missing_ok=missing_ok)
+
+
+def delete_empty_dirs(dir_path: str) -> None:
+    """Delete the empty directories under dir_path, deepest first, but not dir_path itself.
+    A symbolic link, even to a directory, is considered a link here.
+    Those links neither deleted nor looked into by this function."""
+    if storage_backend(dir_path) != StorageBackend.LOCAL:
+        return
+    # A directory is listed after its parent, so in reverse its subdirectories come first.  A link to a directory is
+    # listed with the files, not the directories.
+    walk = UPath(dir_path).walk(on_error=_raise_error, follow_symlinks=False)
+    sub_dirs = [parent.joinpath(name) for parent, dir_names, _ in walk for name in dir_names]
+    for sub_dir in reversed(sub_dirs):
+        if not any(sub_dir.iterdir()):
+            sub_dir.rmdir()
 
 
 def glob(dir_path: str, pattern: str) -> List[str]:
