@@ -38,9 +38,9 @@ class RelativePathUtil:
         otherwise return f as absolute."""
         if strict:
             if not path_util.is_dir(relative_to_directory):
-                raise ValueError(f"relativeTo path {relative_to_directory} is not a directory.")
+                raise NotADirectoryError(f"relativeTo path {relative_to_directory} is not a directory.")
             if not path_util.is_dir(possible_ancestor_directory):
-                raise ValueError(f"possibleAncestor path {possible_ancestor_directory} is not a directory.")
+                raise NotADirectoryError(f"possibleAncestor path {possible_ancestor_directory} is not a directory.")
         f_path = path_util.resolve(f)
         ancestor_path = path_util.resolve(possible_ancestor_directory)
         if path_util.is_parent_child(ancestor_path, f_path) or f_path == ancestor_path:
@@ -53,7 +53,7 @@ class RelativePathUtil:
         if relative_to_directory is None:
             relative_to_directory = "."
         if strict and not path_util.is_dir(relative_to_directory):
-            raise ValueError(f"relativeTo path {relative_to_directory} is not a directory.")
+            raise NotADirectoryError(f"relativeTo path {relative_to_directory} is not a directory.")
         if path_util.is_absolute(f):
             return path_util.normpath(f)
         return path_util.normpath(path_util.join(relative_to_directory, f))

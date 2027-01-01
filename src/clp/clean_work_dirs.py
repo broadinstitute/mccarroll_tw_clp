@@ -35,7 +35,8 @@ import yaml
 
 import util.path_util as path_util
 from util import project_metadata_util, tw_util
-from util.argparse_util import HiddenArguments, LaunchSnRnaError, datetime_type
+from util.argparse_util import HiddenArguments, datetime_type
+from util.errors import ClpUserError, run_main
 from util.path_util import StorageBackend
 from util.project_metadata_util import PROJECT_METADATA_DEFAULTS, ProjectMetadata
 from util.tw_runs_util import (
@@ -186,14 +187,10 @@ class CleanWorkDirs:
         """Return the workspaces to clean."""
         project_metadata = ProjectMetadata.from_yaml(args.project_metadata, PROJECT_METADATA_STORAGE_BACKEND)
         if args.project:
-            if args.project not in project_metadata.projects:
-                raise LaunchSnRnaError(
-                    f"Project '{args.project}' not found in the project metadata '{args.project_metadata}'",
-                )
             return [project_metadata.tower_workspace(args.project)]
         workspaces = project_metadata.tower_workspaces()
         if not workspaces:
-            raise LaunchSnRnaError(
+            raise ClpUserError(
                 f"No project has a 'tower_workspace' in the project metadata '{args.project_metadata}'",
             )
         return workspaces
@@ -530,11 +527,7 @@ class CleanWorkDirs:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    try:
-        return CleanWorkDirs().main(argv)
-    except LaunchSnRnaError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        return 1
+    return run_main(lambda: CleanWorkDirs().main(argv))
 
 
 if __name__ == "__main__":

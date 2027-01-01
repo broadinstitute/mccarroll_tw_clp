@@ -27,7 +27,7 @@ from datetime import datetime
 from typing import List, Optional, Tuple
 
 from util import path_util
-from util.errors import LaunchSnRnaError
+from util.errors import ClpUserError
 
 
 class HiddenArguments:
@@ -79,9 +79,11 @@ def optional_email_type(value: str) -> Optional[str]:
 
 
 def path_type(value: str) -> str:
-    """A local or gs:// path.  A relative local path is made absolute, because the workflow does not run in the
-    current directory."""
-    return path_util.absolute(value)
+    """A local or gs:// path.  A relative local path is made absolute."""
+    try:
+        return path_util.absolute(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"unsupported path '{value}'") from None
 
 
 def file_type(value: str) -> str:
@@ -111,7 +113,7 @@ def check_preexisting_directory(allow_overwrite: bool, dir_to_check: str) -> Non
     """If the output directory already exists, raise an error, or with --allow-overwrite print a warning."""
     if path_util.exists(dir_to_check):
         if not allow_overwrite:
-            raise LaunchSnRnaError(
+            raise ClpUserError(
                 f"Output directory '{dir_to_check}' already exists. Use --allow-overwrite to overwrite.")
         else:
             print(f"Warning: Output directory '{dir_to_check}' already exists and will be overwritten.",

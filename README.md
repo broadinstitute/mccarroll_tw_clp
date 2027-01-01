@@ -19,7 +19,7 @@ with DRAGEN output.
 the middle of the workflow based on existing snRNA output.
 - launchScrnaAggregation: launch the scRNA aggregation pipeline in Seqera cloud to merge
 the DGEs of several libraries, as listed in a YAML aggregation manifest.
-- launchGitHub: launch a public Nextflow pipeline on GitHub in Seqera cloud.
+- launchGitHub: launch a Nextflow pipeline on GitHub in Seqera cloud.
 - reportAndValidateSampleIndices: generate a report of sample indices and validate 
 that distribution of reads between libraries is reasonably even, and that not too many 
 sample indices are unknown.

@@ -24,6 +24,7 @@ from enum import StrEnum
 from typing import Any, Optional, Self
 
 from util import path_util
+from util.errors import ClpUserError
 from util.path_util import StorageBackend
 
 TENX_METADATA_DEFAULTS = {
@@ -49,7 +50,7 @@ class TenxMetadata:
         if path is None:
             path = TENX_METADATA_DEFAULTS[storage_backend]
         if path_util.storage_backend(path) != storage_backend:
-            raise ValueError(
+            raise ClpUserError(
                 f"10X metadata path '{path}' is not on the same storage backend as the manifest paths ({storage_backend})")
         tenx_metadata = path_util.load_yaml(path)
         versions_list = tenx_metadata[TenxMetadataKeys.VERSIONS]
@@ -59,6 +60,6 @@ class TenxMetadata:
     def get_tenx_metadata(self, tenx_version: str) -> dict[str, Any]:
         """Find 10X version in tenx_metadata dictionary, and return that chemistry information."""
         if tenx_version not in self.versions:
-            raise ValueError(
-                f'10X chemistry version(s) not found in 10X metadata: {tenx_version}')
+            raise ClpUserError(
+                f"10X chemistry version(s) not found in 10X metadata '{self.path}': {tenx_version}")
         return self.versions[tenx_version]

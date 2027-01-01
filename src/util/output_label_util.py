@@ -31,7 +31,7 @@ import zlib
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional
 
-from util.argparse_util import LaunchSnRnaError
+from util.errors import ClpUserError
 
 # The cbrb arguments that we make decisions based on.
 CBRB_EXPECTED_CELLS = "--expected-cells"
@@ -158,8 +158,8 @@ def make_dropulation_label(vcf: str, donor_file: str) -> str:
 def make_mmc_label(mmc_query_markers: str) -> str:
     name = _basename(mmc_query_markers)
     if not name.endswith("." + QUERY_MARKERS_EXTENSION):
-        raise LaunchSnRnaError(f"mmcQueryMarkers '{mmc_query_markers}' does not have expected extension "
-                               f"{QUERY_MARKERS_EXTENSION}")
+        raise ClpUserError(
+            f"mmcQueryMarkers '{mmc_query_markers}' does not have expected extension {QUERY_MARKERS_EXTENSION}")
     return _strip_extension(name, QUERY_MARKERS_EXTENSION)
 
 

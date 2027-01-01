@@ -32,7 +32,8 @@ from typing import Any, Dict, List, Optional
 
 import util.path_util as path_util
 from util import project_metadata_util, tw_launch_util
-from util.argparse_util import HiddenArguments, LaunchSnRnaError, file_type, path_type
+from util.argparse_util import HiddenArguments, file_type, path_type
+from util.errors import ClpUserError, run_main
 from util.path_util import StorageBackend
 from util.project_metadata_util import ProjectMetadata
 from util.tw_launch_util import build_tw_launch_command, run_tw_launch, tw_run_name, write_params_yaml
@@ -130,10 +131,10 @@ class LaunchScrnaAggregation:
         paths = [dge.get('dge') for dge in dges if dge.get('dge')]
         storage_backends = path_util.storage_backends(paths)
         if not storage_backends:
-            raise LaunchSnRnaError(f"manifest '{manifest_path}' contains no dges")
+            raise ClpUserError(f"manifest '{manifest_path}' contains no dges")
         if len(storage_backends) > 1:
             storage_backends_list = '\n'.join(f"  - {sb.label}" for sb in storage_backends)
-            raise LaunchSnRnaError(
+            raise ClpUserError(
                 f"manifest '{manifest_path}' contains an unsupported mix of path types:\n{storage_backends_list}")
         return storage_backends[0]
 
@@ -168,7 +169,7 @@ class LaunchScrnaAggregation:
             outdir = f"{project_metadata.analysis_dir(args.project, dge_storage_backend)}/aggregation/{args.analysis_id}"
 
         if path_util.storage_backend(outdir) != dge_storage_backend:
-            raise LaunchSnRnaError(
+            raise ClpUserError(
                 f"--output-dir '{outdir}' must be a {dge_storage_backend.label} to match the manifest's dges")
 
         if path_util.storage_backend(manifest) != dge_storage_backend:
@@ -208,17 +209,21 @@ class LaunchScrnaAggregation:
 
         run_name = tw_run_name(args.analysis_id)
         lstCommandLine = build_tw_launch_command(
-            args, tower_workspace, params_yaml, run_name, outdir)
+            args,
+            tower_workspace,
+            params_yaml,
+            run_name,
+            outdir,
+            args.pipeline,
+            args.revision,
+            args.commit_id,
+        )
         run_tw_launch(lstCommandLine, args)
         return 0
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    try:
-        return LaunchScrnaAggregation().main(argv)
-    except LaunchSnRnaError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        return 1
+    return run_main(lambda: LaunchScrnaAggregation().main(argv))
 
 
 if __name__ == "__main__":

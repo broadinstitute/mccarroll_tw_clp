@@ -33,7 +33,8 @@ from manifest.constants import FASTQ_READ1, FASTQ_READ2
 from manifest.manifest_keys import libraries, libraryDefaults, SnRnaDragenManifestKey, library, experimentDate, rgsm
 from manifest.util.manifest_util import YamlManifestUtil
 from util import misc_util
-from util.argparse_util import LaunchSnRnaError, path_type
+from util.argparse_util import path_type
+from util.errors import ClpUserError, run_main
 
 _FASTQ_LIST_COLUMNS = ["RGSM", "Read1File", "Read2File"]  # We don't care about columns "RGID", "RGLB", "Lane"
 
@@ -61,7 +62,7 @@ class LaunchSnRnaDragen(LaunchSnRna):
 
         self.manifests = YamlManifestUtil.apply_defaults(self.manifest, libraryDefaults, libraries)
         if args.output_dir and len(self.manifests) > 1:
-            raise LaunchSnRnaError(
+            raise ClpUserError(
                 f"--output-dir cannot be used with multiple libraries ({len(self.manifests)} found in manifest), "
                 "because they would all write to the same output directory.")
         # Libraries with the same run name would write to the same default output directory.
@@ -73,7 +74,7 @@ class LaunchSnRnaDragen(LaunchSnRna):
                 continue  # Missing required keys are reported by manifest validation.
             run_name = self.getRunName(manifest)
             if run_name in seen_run_names:
-                raise LaunchSnRnaError(
+                raise ClpUserError(
                     f"Multiple libraries have the same experimentDate and library ('{run_name}'), "
                     "so they would write to the same output directory.")
             seen_run_names.add(run_name)
@@ -92,7 +93,7 @@ class LaunchSnRnaDragen(LaunchSnRna):
             fastq_entries = []
             for manifest_rgsm in lstRgsm:
                 if manifest_rgsm not in fastqDict:
-                    raise LaunchSnRnaError(
+                    raise ClpUserError(
                         f"rgsm '{manifest_rgsm}' not found in '{self.fastq_list_path}'")
                 fastq_entries.extend(fastqDict[manifest_rgsm])
             manifest[FASTQ_READ1] = [f"{self.run_folder}/{read1}" for read1, _read2 in fastq_entries]
@@ -115,11 +116,7 @@ class LaunchSnRnaDragen(LaunchSnRna):
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    try:
-        return LaunchSnRnaDragen().main(argv)
-    except LaunchSnRnaError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        return 1
+    return run_main(lambda: LaunchSnRnaDragen().main(argv))
 
 
 if __name__ == "__main__":

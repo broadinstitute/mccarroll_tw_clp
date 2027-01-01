@@ -39,12 +39,12 @@ from manifest.util.path_collector import collect_paths
 from util import argparse_util, misc_util, output_label_util, project_metadata_util, tw_launch_util
 from util.argparse_util import (
     HiddenArguments,
-    LaunchSnRnaError,
     check_preexisting_directory,
     email_type,
     file_type,
     path_type,
 )
+from util.errors import ClpUserError, run_main
 from util.path_util import StorageBackend
 from util.project_metadata_util import ProjectMetadata
 from util.reference_metadata_util import validateReference, getReferenceName, get_reference_parents
@@ -81,7 +81,7 @@ class LaunchSnRna:
     def stage_index(self, stage: str) -> int:
         """Return the index of the given stage in the stages list."""
         if stage not in self.stages:
-            raise LaunchSnRnaError(f"Invalid stage: {stage}")
+            raise ClpUserError(f"Invalid stage: {stage}")
         return self.stages.index(stage)
 
     def print_manifest_keys(self, out) -> None:
@@ -143,11 +143,11 @@ class LaunchSnRna:
         try:
             loaded = yaml.safe_load(yaml_string)
         except yaml.YAMLError as e:
-            raise LaunchSnRnaError(f"could not parse --yaml string '{yaml_string}': {e}")
+            raise ClpUserError(f"could not parse --yaml string '{yaml_string}': {e}")
         if loaded is None:
             return {}
         if not isinstance(loaded, dict):
-            raise LaunchSnRnaError(
+            raise ClpUserError(
                 f"expected a yaml mapping in --yaml string '{yaml_string}', found {type(loaded).__name__}")
         return loaded
 
@@ -225,7 +225,7 @@ class LaunchSnRna:
                 outputSubDir = outputSubDir + "/mmc/" + manifest['mmc_label']
         elif startAtIndex == self.stage_index(Stage.mmc.name):
             if 'mmc_label' not in manifest:
-                raise LaunchSnRnaError("Unpossible! mmc_label not in manifest when starting at mmc stage")
+                raise RuntimeError("Unpossible! mmc_label not in manifest when starting at mmc stage")
             outputSubDir = outputSubDir + "/mmc/" + manifest['mmc_label']
         return outputSubDir
 
@@ -253,7 +253,7 @@ class LaunchSnRna:
         if args.output_dir:
             outdir = args.output_dir
             if path_util.storage_backend(outdir) != self.storage_backend:
-                raise LaunchSnRnaError(
+                raise ClpUserError(
                     f"Output directory '{outdir}' is not on the same storage backend as the manifest paths ({self.storage_backend})"
                 )
         else:
@@ -267,10 +267,10 @@ class LaunchSnRna:
             manifest['start_at'] = Stage.mmc.name
             start_at = Stage.mmc.name
         if start_at == Stage.mmc.name and 'mmc_label' not in manifest:
-            raise LaunchSnRnaError("Cannot start at mmc stage without specifying mmcQueryMarkers in the manifest")
+            raise ClpUserError("Cannot start at mmc stage without specifying mmcQueryMarkers in the manifest")
         if args.stop_at:
             if self.stage_index(args.stop_at) < self.stage_index(start_at):
-                raise LaunchSnRnaError(
+                raise ClpUserError(
                     f"Cannot stop at stage '{args.stop_at}' which is before the start_at stage '{start_at}'")
             manifest['stop_at'] = args.stop_at
         for fastq in manifest[FASTQ_READ1] + manifest[FASTQ_READ2]:
@@ -283,7 +283,15 @@ class LaunchSnRna:
         params_yaml = write_params_yaml(manifest, manifest['library'], args.verbose)
         runName = tw_run_name(runName)
         lstCommandLine = build_tw_launch_command(
-            args, self.get_tower_workspace(args), params_yaml, runName, outdir)
+            args,
+            self.get_tower_workspace(args),
+            params_yaml,
+            runName,
+            outdir,
+            args.pipeline,
+            args.revision,
+            args.commit_id,
+        )
         run_tw_launch(lstCommandLine, args)
 
     def get_manifest_label(self, manifest: Dict[str, Any]) -> str:
@@ -304,7 +312,7 @@ class LaunchSnRna:
                 paths = by_storage_backend.setdefault(path_util.storage_backend(path), [])
                 paths.append(f"{prefix}{location}={path}")
         if len(by_storage_backend) == 0:
-            raise LaunchSnRnaError("Expected at least one path in the manifest, but found none.")
+            raise ClpUserError("Expected at least one path in the manifest, but found none.")
         if len(by_storage_backend) > 1:
             details = []
             for storage_backend, paths in by_storage_backend.items():
@@ -312,7 +320,7 @@ class LaunchSnRna:
                 storage_backend_details = f"{storage_backend.label}:\n  - {path_details}"
                 details.append(storage_backend_details)
             detail = "\n".join(details)
-            raise LaunchSnRnaError(f"manifest paths must all be the same type, but found a mix:\n{detail}")
+            raise ClpUserError(f"manifest paths must all be the same type, but found a mix:\n{detail}")
         self.storage_backend = next(iter(by_storage_backend.keys()))
 
     def main(self, argv: Optional[List[str]] = None) -> int:
@@ -330,11 +338,7 @@ class LaunchSnRna:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    try:
-        return LaunchSnRna().main(argv)
-    except LaunchSnRnaError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        return 1
+    return run_main(lambda: LaunchSnRna().main(argv))
 
 
 if __name__ == "__main__":

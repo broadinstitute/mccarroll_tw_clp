@@ -41,7 +41,7 @@ os.environ.setdefault("GRPC_VERBOSITY", "NONE")
 import yaml
 from upath import UPath
 
-from util.errors import LaunchSnRnaError
+from util.errors import ClpUserError
 
 
 class StorageBackend(StrEnum):
@@ -126,11 +126,11 @@ def load_yaml(path: str) -> Dict[str, Any]:
     try:
         loaded = yaml.safe_load(read_text(path))
     except yaml.YAMLError as e:
-        raise LaunchSnRnaError(f"could not parse yaml at '{path}': {e}") from None
+        raise ClpUserError(f"could not parse yaml at '{path}': {e}") from None
     if loaded is None:
         return {}
     if not isinstance(loaded, dict):
-        raise LaunchSnRnaError(
+        raise ClpUserError(
             f"expected a yaml mapping at '{path}', found {type(loaded).__name__}")
     return loaded
 
@@ -140,9 +140,9 @@ def load_json(path: str) -> Dict[str, Any]:
     try:
         loaded = json.loads(read_text(path))
     except json.JSONDecodeError as e:
-        raise LaunchSnRnaError(f"could not parse json at '{path}': {e}") from None
+        raise ClpUserError(f"could not parse json at '{path}': {e}") from None
     if not isinstance(loaded, dict):
-        raise LaunchSnRnaError(
+        raise ClpUserError(
             f"expected a json object at '{path}', found {type(loaded).__name__}")
     return loaded
 

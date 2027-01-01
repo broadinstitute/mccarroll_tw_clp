@@ -30,7 +30,7 @@ import yaml
 
 from util import path_util, tw_util
 from util.argparse_util import HiddenArguments, path_type
-from util.errors import LaunchSnRnaError
+from util.errors import ClpUserError
 from util.path_util import StorageBackend
 from util.tw_util import run_tw_json, tw_command
 
@@ -169,11 +169,17 @@ def build_tw_launch_command(
         params_file: Optional[str],
         run_name: Optional[str],
         output_dir: str,
+        pipeline: str,
+        revision: Optional[str],
+        commit_id: Optional[str],
         main_script: Optional[str] = None,
         schema_name: Optional[str] = None,
 ) -> List[str]:
     """Build the `tw launch` command line from the options added by add_tw_launch_arguments.
 
+    The pipeline, revision and commit_id are parameters rather than read from args, because a launcher may work them
+    out from a URL rather than take them as the user gave them.
+    With no revision or commit_id, `tw` runs the pipeline's default branch.
     With no params_file the pipeline runs with its default params, and with no run_name Seqera generates one.
     With no main_script the pipeline runs main.nf, and with no schema_name Seqera uses nextflow_schema.json, both at
     the root of the repository.
@@ -185,7 +191,7 @@ def build_tw_launch_command(
     # `tw launch` currently does not, but an issue has been filed here:
     # https://github.com/seqeralabs/tower-cli/issues/762
     (compute_env, config_file) = get_tw_compute(args, workspace, output_dir)
-    command = tw_command(args, args.dry_run) + [
+    command = tw_command(args) + [
         "launch",
         "--workspace=" + workspace,
         "--compute-env=" + compute_env,
@@ -195,8 +201,8 @@ def build_tw_launch_command(
     optional_flags = [
         ("--params-file", params_file),
         ("--name", run_name),
-        ("--revision", args.revision),
-        ("--commit-id", args.commit_id),
+        ("--revision", revision),
+        ("--commit-id", commit_id),
         ("--profile", args.profile),
         ("--work-dir", args.work_dir),
         ("--workspace-secrets", args.workspace_secrets),
@@ -216,7 +222,7 @@ def build_tw_launch_command(
         ("--stub-run", args.stub_run),
     ]
     command.extend(flag for flag, value in switches if value)
-    command.append(args.pipeline)
+    command.append(pipeline)
     return command
 
 
@@ -225,7 +231,7 @@ def run_tw_launch(command: List[str], args: argparse.Namespace) -> None:
     if args.verbose or args.dry_run:
         print(" ".join(command))
     if not args.dry_run:
-        subprocess.run(command, check=True)
+        subprocess.run(command, check=True, env=tw_util.tw_env())
 
 
 def list_compute_envs(args: argparse.Namespace, workspace: str) -> List[dict[str, Any]]:
@@ -244,9 +250,10 @@ def view_compute_env(args: argparse.Namespace, compute_env: str, workspace: str)
             ["compute-envs", "view", "--name=" + compute_env, "--workspace=" + workspace],
         )
     except subprocess.CalledProcessError as e:
-        raise ValueError(
+        e.add_note(
             f"Could not view compute environment '{compute_env}' in workspace '{workspace}'.  "
-            f"Check that it exists, or use --compute-env to choose another.") from e
+            f"Check that it exists, or use --compute-env to choose another.")
+        raise
     if not isinstance(compute_env_info, dict):
         raise ValueError(
             f"expected a JSON object for compute environment '{compute_env}', found {type(compute_env_info).__name__}")
@@ -318,7 +325,7 @@ def resolve_compute_env(compute_env: Optional[str], backend: StorageBackend, out
     other_prefixes = [
         prefix for prefix in COMPUTE_ENV_PREFIXES.values() if prefix.lower().startswith(compute_env.lower())]
     if other_prefixes:
-        raise LaunchSnRnaError(
+        raise ClpUserError(
             f"--compute-env {compute_env} ({', '.join(other_prefixes)}) cannot be used with {backend.label} outputs "
             f"('{output_dir}').  Use {compute_env_prefix} or omit --compute-env.")
     return compute_env
@@ -329,11 +336,6 @@ def get_tw_compute(args: argparse.Namespace, workspace: str, output_dir: str) ->
     backend = path_util.storage_backend(output_dir)
     compute_env_prefix = COMPUTE_ENV_PREFIXES[backend]
     compute_env = resolve_compute_env(args.compute_env, backend, output_dir)
-
-    if args.dry_run:
-        if not compute_env:
-            compute_env = f"{compute_env_prefix}_<suffix>"
-        return compute_env, f'{compute_env}.tmp.config'
 
     if not compute_env:
         compute_env_suffix = get_compute_env_suffix(args, workspace)

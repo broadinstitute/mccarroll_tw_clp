@@ -31,6 +31,7 @@ import sys
 from typing import Dict, List
 
 from util import path_util
+from util.errors import ClpUserError, run_main
 
 COLUMNS = ["library", "nuclei", "reads_per_umi", "median_umis", "ambient_peak", "cell_selection"]
 METRICS_SUFFIX = ".cell_selection_assignments_summary.txt"
@@ -43,10 +44,14 @@ METRICS_COLUMNS = {
 
 
 def library_name(library_dir: str) -> str:
-    properties = path_util.load_yaml(path_util.join(library_dir, "properties.yaml"))
+    properties_path = path_util.join(library_dir, "properties.yaml")
+    if not path_util.is_file(properties_path):
+        raise ClpUserError(f"'{library_dir}' is not a library directory: it has no properties.yaml")
+    properties = path_util.load_yaml(properties_path)
     for key in ("experimentDate", "library"):
         if key not in properties:
-            raise Exception(f"'{key}' not found in properties.yaml of '{library_dir}'")
+            raise ClpUserError(
+                f"'{library_dir}' is not a library directory: '{key}' not found in its properties.yaml")
     return f"{properties['experimentDate']}_{properties['library']}"
 
 
@@ -63,15 +68,15 @@ def read_metrics(cell_selection_dir: str) -> Dict[str, str]:
     """Load the single data row of <library>.readQualityMetrics.txt in the cell selection directory."""
     metrics_paths = path_util.glob(cell_selection_dir, f"*{METRICS_SUFFIX}")
     if len(metrics_paths) != 1:
-        raise Exception(f"expected exactly one *{METRICS_SUFFIX} in '{cell_selection_dir}', "
+        raise ValueError(f"expected exactly one *{METRICS_SUFFIX} in '{cell_selection_dir}', "
                         f"found {len(metrics_paths)}")
     reader = csv.DictReader(path_util.read_text(metrics_paths[0]).splitlines(), delimiter="\t")
     missing = [col for col in METRICS_COLUMNS.values() if col not in (reader.fieldnames or [])]
     if missing:
-        raise Exception(f"'{metrics_paths[0]}' is missing column(s): {', '.join(missing)}")
+        raise ValueError(f"'{metrics_paths[0]}' is missing column(s): {', '.join(missing)}")
     rows = list(reader)
     if len(rows) != 1:
-        raise Exception(f"expected exactly one data row in '{metrics_paths[0]}', found {len(rows)}")
+        raise ValueError(f"expected exactly one data row in '{metrics_paths[0]}', found {len(rows)}")
     return rows[0]
 
 
@@ -81,7 +86,7 @@ def make_rows(library_dir: str) -> List[Dict[str, str]]:
     for cell_selection_dir in find_cell_selection_dirs(library_dir):
         properties = path_util.load_yaml(path_util.join(cell_selection_dir, "properties.yaml"))
         if "cell_selection_label" not in properties:
-            raise Exception(f"'cell_selection_label' not found in properties.yaml of '{cell_selection_dir}'")
+            raise ValueError(f"'cell_selection_label' not found in properties.yaml of '{cell_selection_dir}'")
         metrics = read_metrics(cell_selection_dir)
         row = {"library": library, "cell_selection": properties["cell_selection_label"]}
         row.update({column: metrics[source] for column, source in METRICS_COLUMNS.items()})
@@ -89,17 +94,21 @@ def make_rows(library_dir: str) -> List[Dict[str, str]]:
     return rows
 
 
+def write_table(library_dirs: List[str]) -> int:
+    """Write the table for the library directories to stdout, and return the exit code."""
+    writer = csv.DictWriter(sys.stdout, fieldnames=COLUMNS, delimiter="\t", lineterminator="\n")
+    writer.writeheader()
+    for library_dir in library_dirs:
+        writer.writerows(make_rows(library_dir))
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("library_dirs", nargs="+", metavar="LIBRARY_DIR",
                         help="Library directory")
     args = parser.parse_args(argv)
-
-    writer = csv.DictWriter(sys.stdout, fieldnames=COLUMNS, delimiter="\t", lineterminator="\n")
-    writer.writeheader()
-    for library_dir in args.library_dirs:
-        writer.writerows(make_rows(library_dir))
-    return 0
+    return run_main(lambda: write_table(args.library_dirs))
 
 
 if __name__ == "__main__":

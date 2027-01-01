@@ -25,14 +25,12 @@ import argparse
 import json
 import os
 import subprocess
-import sys
-from typing import Any, List
+from typing import Any, Dict, List
 
+from util import secrets_util
 from util.argparse_util import HiddenArguments
-from util.errors import LaunchSnRnaError
 
 TOWER_ACCESS_TOKEN_ENV = "TOWER_ACCESS_TOKEN"
-_warned_missing_tower_access_token = False
 
 
 def add_verbose_argument(parser: argparse.ArgumentParser) -> None:
@@ -47,7 +45,7 @@ def add_verbose_argument(parser: argparse.ArgumentParser) -> None:
 
 
 def add_dry_run_argument(parser: argparse.ArgumentParser, help: str) -> None:
-    """Add --dry-run.  Pass its value to tw_command(), so a missing access token is only a warning."""
+    """Add --dry-run.  A dry run never launches, changes or writes anything except temp files."""
     parser.add_argument("--dry-run", action="store_true", default=False, help=help)
 
 
@@ -63,25 +61,14 @@ def add_tw_executable_argument(hidden: HiddenArguments, container) -> None:
     )
 
 
-def check_tower_access_token(dry_run: bool) -> None:
-    """Require TOWER_ACCESS_TOKEN.  Only warn for a dry run that will not run the command."""
-    global _warned_missing_tower_access_token
-    if os.environ.get(TOWER_ACCESS_TOKEN_ENV):
-        return
-    if not dry_run:
-        raise LaunchSnRnaError(
-            f"{TOWER_ACCESS_TOKEN_ENV} is not set.",
-        )
-    if not _warned_missing_tower_access_token:
-        _warned_missing_tower_access_token = True
-        print(f"Warning: {TOWER_ACCESS_TOKEN_ENV} is not set.  `tw` will fail without it.", file=sys.stderr)
+def tw_env() -> Dict[str, str]:
+    """Return the environment to run `tw` in: this process's, with TOWER_ACCESS_TOKEN from the environment or else
+    from the Nextflow secrets store.  `tw` needs it, even for a dry run that only reads."""
+    return {**os.environ, TOWER_ACCESS_TOKEN_ENV: secrets_util.require_secret(TOWER_ACCESS_TOKEN_ENV)}
 
 
-def tw_command(args: argparse.Namespace, dry_run: bool = False) -> List[str]:
-    """Return the start of a `tw` command line, asking `tw` to log its HTTP requests at -vv and above.
-
-    Pass dry_run=True only if the command will not be run, so a missing access token is a warning."""
-    check_tower_access_token(dry_run)
+def tw_command(args: argparse.Namespace) -> List[str]:
+    """Return the start of a `tw` command line, asking `tw` to log its HTTP requests at -vv and above."""
     command = [args.tw]
     if args.verbose >= 2:
         command.append("--verbose")
@@ -103,4 +90,4 @@ def _run(args: argparse.Namespace, command: List[str], stdout: int) -> subproces
     """Run a command, printing it first at -v and above.  Raises CalledProcessError if it fails."""
     if args.verbose:
         print(" ".join(command))
-    return subprocess.run(command, check=True, stdout=stdout, text=True)
+    return subprocess.run(command, check=True, stdout=stdout, text=True, env=tw_env())

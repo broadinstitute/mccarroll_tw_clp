@@ -119,4 +119,4 @@ def _default_validator(tyype: YamlSchemaElementType) -> YamlSchemaElementValidat
         return validators.YamlFloatValidator()
     if tyype == YamlSchemaElementType.ENUM:
         return validators.YamlEnumValidator()
-    raise ValueError("unpossible!")
+    raise RuntimeError(f"unhandled YamlSchemaElementType {tyype}")
