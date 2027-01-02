@@ -55,6 +55,7 @@ _MODULE_DOC = __doc__
 CLEANED_FILE_NAME = "cleaned_task_dir.yaml"
 PENDING_FILE_NAME = "cleaned_task_dir.pending.yaml"
 _CLEANING_FILE_NAMES = (CLEANED_FILE_NAME, PENDING_FILE_NAME)
+FUSION_METRICS_FILE_NAME = ".fusion/metrics.jsonl.gz"
 CLEANED_LABEL = "cleaned"
 LIST_TASKS_WITH_WORKDIR_COLUMN = False # Waiting on https://github.com/seqeralabs/tower-cli/pull/769
 DEFAULT_EARLIEST_DAYS_AGO = 45
@@ -83,15 +84,24 @@ def tasks_root(task_dir: str) -> str:
 
 
 def is_task_log(file_name: str) -> bool:
-    """Return True for a file that `nextflow clean -keep-logs` keeps."""
-    return file_name.startswith(".command.") or file_name == ".exitcode"
+    """Return True for a file that `nextflow clean -keep-logs` keeps, or a file that Fusion tags as metadata.
+    """
+    # `fusion.tags` currently tags `[.command.*|.exitcode|.fusion.*]` as metadata:
+    #  - https://docs.seqera.io/nextflow/reference/config/fusion#fusiontags
+    return file_name.startswith((".command.", ".fusion.")) or file_name == ".exitcode"
 
 
 def is_kept(task_dir: str, path: str) -> bool:
-    """Return True for a file in a task directory that is never removed: a task log, or a file written by this at the
-    top of the task directory."""
+    """Return True for a file in a task directory that is never removed."""
     name = path_util.basename(path)
-    return is_task_log(name) or (path_util.parent_dir(path) == task_dir and name in _CLEANING_FILE_NAMES)
+    # Fusion task metrics may be useful for future troubleshooting.
+    # Keeping for now, but we may remove them later if they are not useful.
+    # - https://docs.seqera.io/fusion/troubleshooting/fusion-task-metrics
+    return (
+            is_task_log(name)
+            or path == path_util.join(task_dir, FUSION_METRICS_FILE_NAME)
+            or (path_util.parent_dir(path) == task_dir and name in _CLEANING_FILE_NAMES)
+    )
 
 
 class TaskOutcome(StrEnum):
@@ -280,9 +290,9 @@ class CleanWorkDirs:
         # Ensure the file is not under a symbolic link to a directory, e.g. link/x
         if path_util.has_symlink_between(task_dir, path_util.parent_dir(path)):
             return f"'{path}' is under a symbolic link"
-        # Ensure the file is not a task log or one of the files written by us.
+        # Ensure the file is not any other kept file.
         if is_kept(task_dir, path):
-            return "it is a task log or a file written by cleanWorkDirs, which are kept"
+            return "it is a file that should be kept"
         return None
 
     @staticmethod
@@ -323,7 +333,7 @@ class CleanWorkDirs:
             task: TwTask,
             dirs_found: Dict[str, bool],
     ) -> TaskResult:
-        """Leave the task logs and a cleaned_task_dir.yaml, remove everything else."""
+        """Leave the task logs, the Fusion metrics, and a cleaned_task_dir.yaml, remove everything else."""
         if not task.task_dir:
             return TaskResult(task, TaskOutcome.NO_TASK_DIR)
 
