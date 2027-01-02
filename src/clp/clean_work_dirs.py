@@ -24,12 +24,13 @@
 import argparse
 import getpass
 import re
+import subprocess
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from enum import StrEnum
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import yaml
 
@@ -422,7 +423,11 @@ class CleanWorkDirs:
 
     @staticmethod
     def read_tasks(args: argparse.Namespace, workspace: str, run: TwRun) -> List[TwTask]:
-        """Return all the tasks of a run, with their task directories.  See LIST_TASKS_WITH_WORKDIR_COLUMN."""
+        """Return all the tasks of a run, with their task directories.  See LIST_TASKS_WITH_WORKDIR_COLUMN.
+        Raises CalledProcessError if `tw` fails."""
+        # A run that never started has no tasks, and `tw runs dump` fails on it because it has no Nextflow log.
+        if run.start is None:
+            return []
         if not LIST_TASKS_WITH_WORKDIR_COLUMN:
             return dump_run_tasks(args, workspace, run.id)
         return list_run_tasks(args, workspace, run.id)
@@ -433,12 +438,21 @@ class CleanWorkDirs:
             workspace: str,
             session_runs: List[TwRun],
             dirs_found: Dict[str, bool],
-    ) -> List[TaskResult]:
-        """Clean the task directory of each task of a session's runs, oldest run first, printing each result."""
-        results = []
+    ) -> Tuple[List[TaskResult], List[TwRun]]:
+        """Clean the task directory of each task of a session's runs, oldest run first, printing each result.
+        Return the task results, and the runs whose tasks could not be read."""
+        task_results = []
+        unread_runs = []
         seen_task_dirs = set()
         for run in session_runs:
-            for task in self.read_tasks(args, workspace, run):
+            try:
+                tasks = self.read_tasks(args, workspace, run)
+            except subprocess.CalledProcessError:
+                # `tw` has already printed why, e.g. Unable to get Google storage blob: gs://bucket/work/nf-<id>.log
+                print(f"  Failed to read the tasks of {run.describe()}", file=sys.stderr)
+                unread_runs.append(run)
+                continue
+            for task in tasks:
                 # A task directory is listed again by each later run that cached it.  Clean it once, as a task of the
                 # earliest run that lists it, which is usually the run that made it.
                 if task.task_dir and task.task_dir in seen_task_dirs:
@@ -446,8 +460,8 @@ class CleanWorkDirs:
                 seen_task_dirs.add(task.task_dir)
                 result = self.clean_task(args, workspace, run, task, dirs_found)
                 self.print_task_result(args, result)
-                results.append(result)
-        return results
+                task_results.append(result)
+        return task_results, unread_runs
 
     def clean_session(
             self,
@@ -461,7 +475,7 @@ class CleanWorkDirs:
         listed are the runs in the session listed from --earliest until now.
         dirs_found holds the directories already looked up in the workspace.
         Return False only if the runs do not share one work directory.
-        A skipped task, or a missing directory, leaves the session unlabeled without failing."""
+        A skipped task, a missing directory, or a run whose tasks cannot be read leaves the session unlabeled."""
         session_runs = self.find_session_runs(args, workspace, session_id, listed)
         print(f"Session {session_id}")
         for run in session_runs:
@@ -477,20 +491,40 @@ class CleanWorkDirs:
             # Skip manually removed, or an unmounted path.
             print(f"  Skipped: work directory not found: '{work_dir}'")
             return True
-        results = self.clean_tasks(args, workspace, session_runs, dirs_found)
-        counts = Counter(result.outcome for result in results)
-        removed = sum(len(result.removed) for result in results)
+        task_results, unread_runs = self.clean_tasks(args, workspace, session_runs, dirs_found)
+        counts = Counter(result.outcome for result in task_results)
+        removed = sum(len(result.removed) for result in task_results)
         summary = ", ".join(f"{count} {outcome}" for outcome, count in sorted(counts.items()))
         removed_verb = "would be removed" if args.dry_run else "removed"
-        print(f"  {len(results)} task(s): {summary or 'none'}; {removed} file(s) {removed_verb}")
-        missing_roots = dict.fromkeys(r.message for r in results if r.outcome == TaskOutcome.ROOT_NOT_FOUND)
+        if task_results:
+            print(f"  {len(task_results)} task(s): {summary}; {removed} file(s) {removed_verb}")
+        else:
+            print(f"  No tasks: {self.why_no_tasks(session_runs, unread_runs)}")
+        missing_roots = dict.fromkeys(r.message for r in task_results if r.outcome == TaskOutcome.ROOT_NOT_FOUND)
         for root in missing_roots:
             print(f"  Not labeled '{CLEANED_LABEL}': directory of task directories not found: '{root}'")
+        for run in unread_runs:
+            print(f"  Not labeled '{CLEANED_LABEL}': tasks not read: {run.describe()}")
         if TaskOutcome.SKIPPED in counts:
             print(f"  Not labeled '{CLEANED_LABEL}' because of the problems above")
-        if not missing_roots and TaskOutcome.SKIPPED not in counts:
+        if not missing_roots and not unread_runs and TaskOutcome.SKIPPED not in counts:
             self.label_cleaned(args, workspace, session_runs)
         return True
+
+    @staticmethod
+    def why_no_tasks(session_runs: List[TwRun], unread_runs: List[TwRun]) -> str:
+        """Return why a session's runs listed no tasks."""
+        never_started = [run for run in session_runs if run.start is None]
+        # The rest started and were read, but listed no tasks, e.g. a run that failed before submitting any.
+        had_no_tasks = [run for run in session_runs if run not in never_started and run not in unread_runs]
+        reasons = []
+        if never_started:
+            reasons.append(f"{len(never_started)} run(s) never started")
+        if unread_runs:
+            reasons.append(f"tasks of {len(unread_runs)} run(s) not read")
+        if had_no_tasks:
+            reasons.append(f"{len(had_no_tasks)} run(s) had no tasks")
+        return ", ".join(reasons)
 
     @staticmethod
     def label_cleaned(args: argparse.Namespace, workspace: str, session_runs: List[TwRun]) -> None:

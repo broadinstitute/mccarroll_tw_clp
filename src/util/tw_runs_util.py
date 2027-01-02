@@ -56,12 +56,16 @@ class TwRun:
     session_id is the Nextflow session, shared by a run and every resume of it.  resume is False for the first run
     of a session, True for a resume, and None if `tw` did not say.
 
+    start is when the run started, or None if it never did, e.g. a run cancelled while it was still submitted.  A
+    run that never started has no tasks.
+
     labels are the names of the run's labels, e.g. {"cleaned"}, only from list_runs() and list_session_runs().  A
     resource label, e.g. owner=jdoe, is left out."""
     id: str
     run_name: str
     status: str
     submit: Optional[datetime]
+    start: Optional[datetime]
     work_dir: Optional[str]
     session_id: Optional[str]
     resume: Optional[bool]
@@ -71,11 +75,13 @@ class TwRun:
     def from_json(cls, workflow: Dict[str, Any], labels: Optional[List[Dict[str, Any]]] = None) -> Self:
         """Make a run from `tw` JSON: a workflow, and the labels listed with it by `tw runs list --labels`."""
         submit = workflow.get("submit")
+        start = workflow.get("start")
         return cls(
             id=workflow["id"],
             run_name=workflow.get("runName", ""),
             status=workflow.get("status", ""),
             submit=parse_tw_datetime(submit) if submit else None,
+            start=parse_tw_datetime(start) if start else None,
             work_dir=workflow.get("workDir"),
             session_id=workflow.get("sessionId"),
             resume=workflow.get("resume"),
