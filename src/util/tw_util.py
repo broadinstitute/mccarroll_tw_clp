@@ -25,12 +25,14 @@ import argparse
 import json
 import os
 import subprocess
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, Iterator, List
 
 from util import secrets_util
 from util.argparse_util import HiddenArguments
 
 TOWER_ACCESS_TOKEN_ENV = "TOWER_ACCESS_TOKEN"
+
+_PAGE_SIZE = 100
 
 
 def add_verbose_argument(parser: argparse.ArgumentParser) -> None:
@@ -84,6 +86,18 @@ def run_tw_json(args: argparse.Namespace, tw_args: List[str]) -> Any:
     """Run `tw --output=json <tw_args>` and return its parsed output.  Raises CalledProcessError if `tw` fails."""
     result = _run(args, tw_command(args) + ["--output=json"] + tw_args, stdout=subprocess.PIPE)
     return json.loads(result.stdout)
+
+
+def read_pages(args: argparse.Namespace, tw_args: List[str], items: Callable[[Any], List[Any]]) -> Iterator[Any]:
+    """Run a `tw` command that takes --max and --offset for every page, and yield the items of each page.  items
+    returns the items in the parsed output of one page."""
+    offset = 0
+    while True:
+        page = items(run_tw_json(args, tw_args + [f"--max={_PAGE_SIZE}", f"--offset={offset}"]))
+        yield from page
+        if len(page) < _PAGE_SIZE:
+            return
+        offset += _PAGE_SIZE
 
 
 def _run(args: argparse.Namespace, command: List[str], stdout: int) -> subprocess.CompletedProcess:

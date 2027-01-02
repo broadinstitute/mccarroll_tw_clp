@@ -20,6 +20,7 @@ reportAndValidateSampleIndices = "clp.report_and_validate_sample_indices:main"
 makeElabMetricsTable = "clp.make_elab_metrics_table:main"
 launchGitHub = "clp.launch_github:main"
 cleanWorkDirs = "clp.clean_work_dirs:main"
+syncTeamMembers = "clp.sync_team_members:main"
 
 [build-system]
 requires = ["setuptools>=61.0"]

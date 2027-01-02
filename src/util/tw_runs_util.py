@@ -26,16 +26,15 @@ import json
 import tarfile
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Optional, Self
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Self
 
 from util import path_util
-from util.tw_util import run_tw, run_tw_json
+from util.tw_util import read_pages, run_tw, run_tw_json
 
 # Run statuses of a run that may still be using its work directory.  UNKNOWN is when Seqera lost contact with the run,
 # which may still be running.  The other statuses are SUCCEEDED, FAILED and CANCELLED.
 ACTIVE_RUN_STATUSES = frozenset({"SUBMITTED", "RUNNING", "UNKNOWN"})
 
-_PAGE_SIZE = 100
 _DUMP_TASKS_JSON = "workflow-tasks.json"
 
 
@@ -156,22 +155,10 @@ def _list_runs(args: argparse.Namespace, workspace: str, search: str) -> List[Tw
     page.  A run listed again, e.g. moved onto the next page by a run submitted while paging, is only returned once."""
     tw_args = ["runs", "list", "--workspace=" + workspace, "--filter=" + search, "--labels"]
     runs_by_id: Dict[str, TwRun] = {}
-    for element in _read_pages(args, tw_args, lambda output: output.get("workflows") or []):
+    for element in read_pages(args, tw_args, lambda output: output.get("workflows") or []):
         run = TwRun.from_json(element["workflow"], element.get("labels"))
         runs_by_id.setdefault(run.id, run)
     return list(runs_by_id.values())
-
-
-def _read_pages(args: argparse.Namespace, tw_args: List[str], items: Callable[[Any], List[Any]]) -> Iterator[Any]:
-    """Run a `tw` command that takes --max and --offset for every page, and yield the items of each page.  items
-    returns the items in the parsed output of one page."""
-    offset = 0
-    while True:
-        page = items(run_tw_json(args, tw_args + [f"--max={_PAGE_SIZE}", f"--offset={offset}"]))
-        yield from page
-        if len(page) < _PAGE_SIZE:
-            return
-        offset += _PAGE_SIZE
 
 
 def dump_run_tasks(args: argparse.Namespace, workspace: str, run_id: str) -> List[TwTask]:
@@ -192,7 +179,7 @@ def list_run_tasks(args: argparse.Namespace, workspace: str, run_id: str) -> Lis
 
     Requires a `tw` with the workdir column of `tw runs view tasks --columns`.  Without it, `tw` fails."""
     tw_args = ["runs", "view", "-i", run_id, "--workspace=" + workspace, "tasks", "--columns=hash,workdir"]
-    return [TwTask.from_json(task) for task in _read_pages(args, tw_args, lambda output: output or [])]
+    return [TwTask.from_json(task) for task in read_pages(args, tw_args, lambda output: output or [])]
 
 
 def _load_tar_json(tar: tarfile.TarFile, name: str) -> Any:
