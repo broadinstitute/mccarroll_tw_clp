@@ -25,3 +25,4 @@ that distribution of reads between libraries is reasonably even, and that not to
 sample indices are unknown.
 - makeElabMetricsTable: produce a tab-separated table of cell selection statistics for one or more libraries suitable for pasting into an eLab entry.
 - cleanWorkDirs: clean the Nextflow work directories of previous runs.
+- syncTeamMembers: sync the members of a Seqera cloud team with the members of a unix group.
